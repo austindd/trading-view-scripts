@@ -1,0 +1,1194 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("HTF FVG + LTF IFVG Reversal V3 [SB]", "FVG/IFVG Reversal V3 [SB]", overlay = true
+  , max_bars_back    = 5000
+  , max_labels_count = 500
+  , max_lines_count  = 500
+  , max_boxes_count  = 500)
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+//
+// V2's reversal pattern (an LTF IFVG forming inside an HTF FVG, or after a key
+// level sweep) with every fair value gap — HTF zones and LTF gaps alike —
+// replaced by a STRUCTURE FVG, calculated exactly as in Better FVGs V1.
+//
+// Structure FVG (Better FVGs / MSM Sweepable): each timeframe runs MSM V9's
+// point-producing state machine on its own candles. When a structure HIGH H
+// (price P) is confirmed, walk back to the most recent structure high strictly
+// above P; take the structure low printed immediately before it (Lref). If
+// Lref > P, [P, Lref] is a bearish gap. Lows mirror this: the most recent low
+// strictly below a new low P, the high immediately before it (Hpre) < P gives
+// a bullish gap [Hpre, P]. The opposite-edge point (Lref / Hpre) plays the
+// role of candle 1, the gap-forming point (H / L) that of candle 3. A gap is
+// final when confirmed and never repaints. Optional candle validation (wicks
+// that re-entered the gap without becoming points: Off / Trim / Reject), ATR
+// size filters measured on the gap's own timeframe and a backtrack depth limit
+// are as in Better FVGs.
+//
+// Everything else follows V2, translated from candles to structure points:
+//
+//   * HTF side: structure FVGs on up to 6 timeframes (default 5m, 10m, 15m,
+//     30m, 1h, 4h), tracked until broken (HTF close / chart close / wick beyond
+//     the far edge) and optionally drawn. One shared bull / bear colour.
+//
+//   * LTF side: structure FVGs on up to 4 timeframes (default 1m, 2m, 3m, 5m),
+//     never drawn. When an LTF candle CLOSES beyond the far edge of one (a
+//     bearish gap closed above = bullish inversion, a bullish gap closed below
+//     = bearish inversion) within "Max Candles To Invert" LTF candles after
+//     the gap was confirmed, it is checked against the active HTF gaps:
+//        - the HTF gap points the same way as the inversion,
+//        - it is unbroken,
+//        - it was confirmed no later than the LTF gap's candle-1 point
+//          (the opposite-edge structure point) — no hindsight matches,
+//        - the IFVG's tip sits inside it: the lowest low (bullish inversion) /
+//          highest high (bearish) from the candle-1 point through the
+//          inverting candle,
+//        - (optional, on by default) that tip is the most extreme price since
+//          the HTF gap was confirmed,
+//        - optionally the LTF gap itself overlaps / is inside / has its
+//          midpoint inside the HTF gap,
+//        - the LTF timeframe is strictly lower than the HTF timeframe.
+//
+//   * Key level sweeps: unchanged from V2 (session / premarket highs & lows,
+//     weekly / monthly opens, previous week / month / 4h open, close, mid),
+//     including per-LTF level invalidation. The level must exist by the LTF
+//     gap's candle-1 point. The sweep-back window now has its own setting
+//     ("Max Candles To Sweep Back"), since "Max Candles To Invert" is counted
+//     from gap confirmation.
+//
+//   * Opposing FVG filter: unchanged — an unbroken (by default untouched)
+//     opposing HTF structure FVG within 1:1 of the tip-to-close risk blocks
+//     the signal.
+//
+// Signals mark the inverting LTF candle with a highlight box and / or a dot
+// (hover for "1m in 5m/15m + swept Asia L").
+//
+// All timeframes are aggregated locally from chart bars (Better FVGs engine):
+// a candle closes on its confirmed last chart bar (time_close >= time_close of
+// the timeframe), falling back to the first bar of the next period. No
+// request.security() for gaps, so the [1] offset trap in CLAUDE.md cannot
+// occur and every structure point lands on its exact chart bar. Timeframes
+// below the chart timeframe are skipped and listed in a small table. Signals
+// fire on the inverting candle's last chart bar, at its close.
+//
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+grpStruct = "Structure FVGs (all timeframes)"
+histLen      = input.int(500, "Structure History Length", minval = 10, maxval = 5000, group = grpStruct, tooltip = "How many past structure points per timeframe the gap backtrack can search. A point with no qualifying earlier high/low inside this history forms no gap.")
+maxBacktrack = input.int(0, "Max Backtrack (points)", minval = 0, maxval = 1000, group = grpStruct, tooltip = "Only accept a gap when the backtracked high/low is within this many structure points of the new point. 0 = unlimited (same as Better FVGs default).")
+wickCheck    = input.string("Off", "Candle Validation", options = ["Off", "Trim", "Reject"], group = grpStruct, tooltip = "Structure points ignore wicks that never became points. This checks the chart candles between the move through the gap and the gap-forming point.\n\nOff: pure structure (matches Better FVGs default).\nTrim: if a wick re-entered the gap, shrink the gap to the untouched part.\nReject: discard gaps that a wick re-entered.")
+tfAtrLen     = input.int(14, "Gap Size ATR Length", minval = 1, group = grpStruct, tooltip = "ATR of each gap's own timeframe, used by the min / max gap size filters.")
+
+grpHtf = "HTF Fair Value Gaps"
+showHtf       = input.bool(true, "Show HTF FVG Zones", group = grpHtf, tooltip = "Draw HTF structure FVGs as boxes from the gap-forming structure point. Detection and matching run regardless of this setting.")
+htfBullCol    = input.color(#089981, "Bull", inline = "hc", group = grpHtf)
+htfBearCol    = input.color(#f23645, "Bear", inline = "hc", group = grpHtf)
+htfBreakMode  = input.string("HTF Close", "Break Condition", options = ["HTF Close", "Chart Close", "Wick"], group = grpHtf, tooltip = "When an HTF FVG stops being valid for matching.\nHTF Close: a candle of the FVG's own timeframe closes beyond the far edge.\nChart Close: any chart bar closes beyond the far edge.\nWick: any chart bar wicks beyond the far edge.")
+htfMinAtr     = input.float(0.0, "Min Gap Size (ATR multiple)", minval = 0, step = 0.05, group = grpHtf, tooltip = "Ignore HTF gaps smaller than this many ATRs of the gap's own timeframe. 0 disables.")
+htfMaxAtr     = input.float(0.0, "Max Gap Size (ATR multiple)", minval = 0, step = 0.5, group = grpHtf, tooltip = "Ignore HTF gaps larger than this many ATRs of the gap's own timeframe. 0 disables.")
+htfMaxPerTf   = input.int(20, "Max FVGs Per Timeframe", minval = 1, maxval = 60, group = grpHtf, tooltip = "Oldest HTF FVGs are dropped once this limit is exceeded.")
+htfKeepBroken = input.bool(false, "Keep Broken Zones", group = grpHtf, tooltip = "Keep broken HTF zones on the chart, cut off at the breaking bar. Off deletes them to reduce clutter.")
+htfFade       = input.bool(true, "Fade On Touch", group = grpHtf)
+htfShowLabel  = input.bool(false, "Show Timeframe Label On Zones", group = grpHtf)
+htfExtend     = input.int(10, "Extend Right (bars)", minval = 0, maxval = 200, group = grpHtf)
+fillTransp    = input.int(88, "Fill Transparency", minval = 0, maxval = 100, group = grpHtf)
+touchTransp   = input.int(94, "Touched Transparency", minval = 0, maxval = 100, group = grpHtf)
+brokenTransp  = input.int(97, "Broken Transparency", minval = 0, maxval = 100, group = grpHtf)
+borderTransp  = input.int(55, "Border Transparency", minval = 0, maxval = 100, group = grpHtf)
+
+grpHtfTf = "HTF Timeframes"
+h1On = input.bool(true, "1", inline = "h1", group = grpHtfTf)
+h1Tf = input.timeframe("5",   "", inline = "h1", group = grpHtfTf)
+h2On = input.bool(true, "2", inline = "h2", group = grpHtfTf)
+h2Tf = input.timeframe("10",  "", inline = "h2", group = grpHtfTf)
+h3On = input.bool(true, "3", inline = "h3", group = grpHtfTf)
+h3Tf = input.timeframe("15",  "", inline = "h3", group = grpHtfTf)
+h4On = input.bool(true, "4", inline = "h4", group = grpHtfTf)
+h4Tf = input.timeframe("30",  "", inline = "h4", group = grpHtfTf)
+h5On = input.bool(true, "5", inline = "h5", group = grpHtfTf)
+h5Tf = input.timeframe("60",  "", inline = "h5", group = grpHtfTf)
+h6On = input.bool(true, "6", inline = "h6", group = grpHtfTf)
+h6Tf = input.timeframe("240", "", inline = "h6", group = grpHtfTf)
+
+grpLtf = "LTF Inverse Fair Value Gaps"
+l1On = input.bool(true, "1", inline = "l1", group = grpLtf)
+l1Tf = input.timeframe("1", "", inline = "l1", group = grpLtf)
+l2On = input.bool(true, "2", inline = "l2", group = grpLtf)
+l2Tf = input.timeframe("2", "", inline = "l2", group = grpLtf)
+l3On = input.bool(true, "3", inline = "l3", group = grpLtf)
+l3Tf = input.timeframe("3", "", inline = "l3", group = grpLtf)
+l4On = input.bool(true, "4", inline = "l4", group = grpLtf)
+l4Tf = input.timeframe("5", "", inline = "l4", group = grpLtf)
+containMode = input.string("Any", "LTF FVG Must Also Be", options = ["Any", "Overlap", "Fully Inside", "Midpoint Inside"], group = grpLtf, tooltip = "The IFVG's tip (lowest low for bullish / highest high for bearish, from the LTF gap's candle-1 structure point through the inverting candle) must always sit within the HTF FVG. This adds an optional extra rule for the LTF FVG itself.\nAny: no extra rule.\nOverlap: the two ranges intersect.\nFully Inside: the LTF FVG is entirely within the HTF FVG.\nMidpoint Inside: the LTF FVG's midpoint is within the HTF FVG.")
+freshExt    = input.bool(true, "Tip Must Be Fresh Extreme", group = grpLtf, tooltip = "A bullish IFVG only counts if its tip is the lowest low printed since the HTF FVG was confirmed (bearish: the highest high). Rejects IFVGs that are reactions to an earlier, deeper incursion into the HTF FVG.")
+ltfMinAtr   = input.float(0.0, "Min Gap Size (ATR multiple)", minval = 0, step = 0.05, group = grpLtf, tooltip = "Ignore LTF gaps smaller than this many ATRs of the gap's own timeframe. 0 disables.")
+ltfMaxAtr   = input.float(0.0, "Max Gap Size (ATR multiple)", minval = 0, step = 0.5, group = grpLtf, tooltip = "Ignore LTF gaps larger than this many ATRs of the gap's own timeframe. 0 disables.")
+ltfMaxAge   = input.int(10, "Max Candles To Invert", minval = 0, maxval = 500, group = grpLtf, tooltip = "An LTF gap must be closed through within this many candles of its own timeframe after it was confirmed (the inverting candle counts). Older gaps are dropped. 0 = no limit (gaps live until inverted or pushed out by the cap below).")
+ltfMaxCands = input.int(50, "Max Tracked FVGs Per Timeframe", minval = 1, maxval = 200, group = grpLtf)
+
+grpSig = "Reversal Signals"
+markerStyle  = input.string("Dot + Candle Box", "Marker", options = ["Dot + Candle Box", "Dot", "Candle Box"], group = grpSig, tooltip = "Candle Box outlines the LTF candle that completed the inversion (all of its chart bars). Dot sits below (bull) / above (bear) that candle; hover it to see what qualified it, e.g. '1m in 5m/15m + swept Asia L, PW Mid'.")
+dotSize      = input.string("Small", "Dot Size", options = ["Tiny", "Small", "Normal"], group = grpSig)
+dotOffset    = input.float(0.3, "Dot Offset (ATR multiple)", minval = 0, step = 0.05, group = grpSig, tooltip = "Distance between the candle's wick and the dot.")
+sigBullCol   = input.color(#00e676, "Bull", inline = "sc", group = grpSig)
+sigBearCol   = input.color(#ff1744, "Bear", inline = "sc", group = grpSig)
+sigBoxTransp = input.int(75, "Candle Box Transparency", minval = 0, maxval = 100, group = grpSig)
+maxSignals   = input.int(200, "Max Signals Kept", minval = 10, maxval = 400, group = grpSig, tooltip = "Oldest signal markers are deleted beyond this count.")
+dynAlerts    = input.bool(true, "Send Dynamic Alerts", group = grpSig, tooltip = "Fire alert() messages naming the timeframes involved. Requires an alert created with 'Any alert() function call'. The static alert conditions below work regardless.")
+
+grpFlt = "Filters"
+oppFilter = input.bool(true, "Block If Opposing HTF FVG Within 1:1", group = grpFlt, tooltip = "Reject an inversion when an opposing HTF FVG (bearish for a bullish signal, and vice versa) overlaps the range from the inverting candle's close out to 1x the distance from the IFVG's tip to that close. Applies to HTF FVG and key level sweep signals alike.")
+oppScope  = input.string("Untouched Only", "Opposing FVGs That Block", options = ["Untouched Only", "All Unbroken"], group = grpFlt, tooltip = "Untouched Only: only opposing HTF FVGs that price has not traded into since they formed can block a signal; a touched FVG is weaker support/resistance.\nAll Unbroken: any opposing HTF FVG that has not been broken blocks.")
+
+grpKey = "Key Level Sweeps"
+useSweeps = input.bool(true, "Signal On Key Level Sweeps", group = grpKey, tooltip = "Also signal an inversion whose tip swept beyond one of the enabled levels below while the inverting candle closed back on the original side. Works independently of the HTF FVG rules.")
+lvlInvalidate = input.bool(true, "Invalidate Levels Crossed Without Sweep", group = grpKey, tooltip = "Per LTF timeframe: once a candle trades through a level, a close back on the original side is required within 'Max Candles To Sweep Back' candles of that timeframe (the crossing candle is candle 1). Any close back counts as a sweep, not only an IFVG. If none comes, the level can no longer produce sweep signals on that timeframe, and its line stops once it is dead on every enabled LTF timeframe.")
+sweepMaxBars  = input.int(6, "Max Candles To Sweep Back", minval = 1, maxval = 500, group = grpKey, tooltip = "Window for the close back on the original side after a level is traded through, in candles of each LTF timeframe, counting the crossing candle.")
+sessTz    = input.string("America/New_York", "Session Timezone", group = grpKey)
+sessBack  = input.int(3, "Session Levels Lookback (sessions)", minval = 1, maxval = 20, group = grpKey, tooltip = "How many completed Asia / London / NY sessions back to use highs and lows from. 1 = only the most recent completed session of each.")
+asiaSess  = input.session("2000-0000", "Asia",   inline = "ka", group = grpKey)
+asiaHiOn  = input.bool(true, "High", inline = "ka", group = grpKey)
+asiaLoOn  = input.bool(true, "Low",  inline = "ka", group = grpKey)
+asiaCol   = input.color(#ab47bc, "", inline = "ka", group = grpKey)
+ldnSess   = input.session("0200-0500", "London", inline = "kl", group = grpKey)
+ldnHiOn   = input.bool(true, "High", inline = "kl", group = grpKey)
+ldnLoOn   = input.bool(true, "Low",  inline = "kl", group = grpKey)
+ldnCol    = input.color(#2962ff, "", inline = "kl", group = grpKey)
+nySess    = input.session("0930-1600", "NY",     inline = "kn", group = grpKey)
+nyHiOn    = input.bool(true, "High", inline = "kn", group = grpKey)
+nyLoOn    = input.bool(true, "Low",  inline = "kn", group = grpKey)
+nyCol     = input.color(#ff9800, "", inline = "kn", group = grpKey)
+preSess   = input.session("0400-0930", "Premarket", inline = "kp", group = grpKey)
+preHiOn   = input.bool(true, "High", inline = "kp", group = grpKey)
+preLoOn   = input.bool(true, "Low",  inline = "kp", group = grpKey)
+preCol    = input.color(#9e9e9e, "", inline = "kp", group = grpKey)
+woOn      = input.bool(true, "Weekly Open",  inline = "ko", group = grpKey)
+moOn      = input.bool(true, "Monthly Open", inline = "ko", group = grpKey)
+openCol   = input.color(#00bcd4, "", inline = "ko", group = grpKey)
+pwoOn     = input.bool(true, "Prev Week Open",  inline = "kw", group = grpKey)
+pwcOn     = input.bool(true, "Close", inline = "kw", group = grpKey)
+pwmOn     = input.bool(true, "Mid",   inline = "kw", group = grpKey)
+pwCol     = input.color(#4caf50, "", inline = "kw", group = grpKey)
+pmoOn     = input.bool(true, "Prev Month Open", inline = "km", group = grpKey)
+pmcOn     = input.bool(true, "Close", inline = "km", group = grpKey)
+pmmOn     = input.bool(true, "Mid",   inline = "km", group = grpKey)
+pmCol     = input.color(#e91e63, "", inline = "km", group = grpKey)
+p4oOn     = input.bool(true, "Prev 4H Open",    inline = "k4", group = grpKey)
+p4cOn     = input.bool(true, "Close", inline = "k4", group = grpKey)
+p4mOn     = input.bool(true, "Mid",   inline = "k4", group = grpKey)
+p4Col     = input.color(#787b86, "", inline = "k4", group = grpKey)
+
+grpKeyVis = "Key Level Lines"
+showLevels = input.bool(true, "Show Key Level Lines", group = grpKeyVis, tooltip = "Draw every enabled key level as a line (colours are set next to each level above). A line extends right while its level is live and stops where the level is replaced, rolls out of the session lookback, or is invalidated on every enabled LTF timeframe. Drawing does not affect signals.")
+lvlStyleIn = input.string("Dotted", "Line Style", options = ["Solid", "Dashed", "Dotted"], group = grpKeyVis)
+lvlWidth   = input.int(1, "Line Width", minval = 1, maxval = 4, group = grpKeyVis)
+lvlLabels  = input.bool(true, "Show Level Names", group = grpKeyVis, tooltip = "Name each live level (e.g. 'Asia L', 'PW Mid') at the right edge of the chart.")
+
+grpGen = "General"
+atrLen = input.int(200, "Chart ATR Length", minval = 1, group = grpGen, tooltip = "Chart-timeframe ATR used for the signal dot offset.")
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+// One structure point, in the order the engine printed them (alternating H/L).
+type SwingPoint
+    bool  isHigh
+    float price
+    int   bar
+
+// One structure fair value gap. HTF gaps own a box (and optional label); LTF
+// gaps own no drawings and only live until they invert or expire.
+type Fvg
+    bool  bull                    // true = bullish (gap below price)
+    float top
+    float bottom
+    int   c1Start                 // chart bar of the opposite-edge structure point ("candle 1")
+    int   leftBar                 // chart bar of the gap-forming structure point (box left edge)
+    int   createdBar              // chart bar the gap was confirmed on
+    float tip     = na            // LTF only: highest high (bull gap) / lowest low (bear gap) since candle 1
+    float ext     = na            // HTF only: lowest low (bull gap) / highest high (bear gap) since confirmation
+    int   age     = 0             // LTF only: own-timeframe candles completed after confirmation
+    bool  touched = false
+    bool  broken  = false
+    box   bx      = na
+    label lbl     = na
+
+// Per-timeframe state: candle aggregation, structure engine and live FVGs.
+type TfState
+    string            name                // timeframe string, e.g. "5", "60"
+    int               sec                 // timeframe length in seconds
+    bool              on
+    bool              isHtf
+    int               slot     = -1       // LTF only: 0-3, index into per-level sweep state
+    // developing candle
+    float             cO       = na
+    float             cH       = na
+    float             cL       = na
+    float             cC       = na
+    int               cStart   = na
+    bool              cOpen    = false
+    // previous completed candle
+    float             pH       = na
+    float             pL       = na
+    float             pC       = na
+    float             atr      = na
+    // MSM state machine
+    bool              ready    = false
+    bool              lookLow  = false
+    bool              lookHigh = false
+    float             vHigh    = na
+    float             vLow     = na
+    int               vHighBar = na
+    int               vLowBar  = na
+    array<SwingPoint> hist
+    array<Fvg>        fvgs
+    // per-bar outputs
+    bool              closedNow = false   // a candle of this timeframe closed on this bar
+    float             closedC   = na      // its close
+    string            bullTxt   = ""      // LTF only: signal text, "" = no signal
+    string            bearTxt   = ""
+    float             bullY     = na
+    float             bearY     = na
+    int               sigBar    = na      // last chart bar of the inverting candle
+
+// ============================================================================
+// CONSTANTS & CALCS
+// ============================================================================
+
+MAX_BACK   = 4999                 // deepest history offset any scan uses
+atrVal     = nz(ta.atr(atrLen))
+drawSigBox = markerStyle != "Dot"
+dotSz      = dotSize == "Tiny" ? size.tiny : dotSize == "Small" ? size.small : size.normal
+drawSigDot = markerStyle != "Candle Box"
+chartSec   = timeframe.in_seconds(timeframe.period)
+halfMs     = chartSec * 500       // half a chart bar, in milliseconds
+
+// Resolved timeframe strings. Blank = chart timeframe. Kept as inline
+// expressions so they remain "simple string" for timeframe.change() and
+// time_close().
+h1Res = h1Tf == "" ? timeframe.period : h1Tf
+h2Res = h2Tf == "" ? timeframe.period : h2Tf
+h3Res = h3Tf == "" ? timeframe.period : h3Tf
+h4Res = h4Tf == "" ? timeframe.period : h4Tf
+h5Res = h5Tf == "" ? timeframe.period : h5Tf
+h6Res = h6Tf == "" ? timeframe.period : h6Tf
+l1Res = l1Tf == "" ? timeframe.period : l1Tf
+l2Res = l2Tf == "" ? timeframe.period : l2Tf
+l3Res = l3Tf == "" ? timeframe.period : l3Tf
+l4Res = l4Tf == "" ? timeframe.period : l4Tf
+
+h1Sec = timeframe.in_seconds(h1Res)
+h2Sec = timeframe.in_seconds(h2Res)
+h3Sec = timeframe.in_seconds(h3Res)
+h4Sec = timeframe.in_seconds(h4Res)
+h5Sec = timeframe.in_seconds(h5Res)
+h6Sec = timeframe.in_seconds(h6Res)
+l1Sec = timeframe.in_seconds(l1Res)
+l2Sec = timeframe.in_seconds(l2Res)
+l3Sec = timeframe.in_seconds(l3Res)
+l4Sec = timeframe.in_seconds(l4Res)
+
+// Timeframes below the chart timeframe cannot be aggregated from chart bars.
+h1Ok = h1On and h1Sec >= chartSec
+h2Ok = h2On and h2Sec >= chartSec
+h3Ok = h3On and h3Sec >= chartSec
+h4Ok = h4On and h4Sec >= chartSec
+h5Ok = h5On and h5Sec >= chartSec
+h6Ok = h6On and h6Sec >= chartSec
+l1Ok = l1On and l1Sec >= chartSec
+l2Ok = l2On and l2Sec >= chartSec
+l3Ok = l3On and l3Sec >= chartSec
+l4Ok = l4On and l4Sec >= chartSec
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+// "5" -> "5m", "60" -> "1h", "240" -> "4h", "D" -> "D".
+tfName(string tf) =>
+    float n   = str.tonumber(tf)
+    string out = tf
+    if not na(n)
+        out := n >= 60 and n % 60 == 0 ? str.tostring(n / 60) + "h" : str.tostring(n) + "m"
+    out
+
+appendName(string list, string nm, string sep) =>
+    list == "" ? nm : list + sep + nm
+
+// Open time of a chart bar, na when it is beyond the history buffer.
+barTime(int b) =>
+    int t   = na
+    int off = bar_index - b
+    if off >= 0 and off <= MAX_BACK
+        t := time[off]
+    t
+
+newTf(string tf, int sec, bool on, bool isHtf, int slot) =>
+    TfState.new(
+      slot  = slot,
+      name  = tf,
+      sec   = sec,
+      on    = on,
+      isHtf = isHtf,
+      hist  = array.new<SwingPoint>(),
+      fvgs  = array.new<Fvg>())
+
+// Highest high over chart bars [fromBar, toBar]; ties go to the most recent bar
+// (same as MSM's findHighestBetween).
+highestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float h = high[bar_index - b]
+            if na(best) or h > best
+                best    := h
+                bestBar := b
+    [best, bestBar]
+
+lowestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float l = low[bar_index - b]
+            if na(best) or l < best
+                best    := l
+                bestBar := b
+    [best, bestBar]
+
+// ---- HTF zone drawing -------------------------------------------------------
+
+drawHtfFvg(TfState st, Fvg f) =>
+    col = f.bull ? htfBullCol : htfBearCol
+    f.bx := box.new(f.leftBar, f.top, bar_index + htfExtend, f.bottom
+      , border_color = color.new(col, borderTransp), border_width = 1
+      , bgcolor = color.new(col, fillTransp))
+    if htfShowLabel
+        f.lbl := label.new(bar_index + htfExtend, math.avg(f.top, f.bottom), tfName(st.name)
+          , style = label.style_label_left, color = color.new(col, 100)
+          , textcolor = color.new(col, 0), size = size.tiny)
+
+deleteFvg(Fvg f) =>
+    if not na(f.bx)
+        box.delete(f.bx)
+    if not na(f.lbl)
+        label.delete(f.lbl)
+
+markTouched(Fvg f) =>
+    if not na(f.bx)
+        box.set_bgcolor(f.bx, color.new(f.bull ? htfBullCol : htfBearCol, touchTransp))
+
+markBroken(Fvg f) =>
+    if not na(f.lbl)
+        label.delete(f.lbl)
+        f.lbl := na
+    if not na(f.bx)
+        box.set_right(f.bx, bar_index)
+        box.set_bgcolor(f.bx, color.new(f.bull ? htfBullCol : htfBearCol, brokenTransp))
+        box.set_border_style(f.bx, line.style_dashed)
+
+// ============================================================================
+// STRUCTURE FVG CREATION (Better FVGs V1)
+// ============================================================================
+
+// Called when the engine confirms a structure point that passed the gap test.
+// isHigh = the new point is a high (bearish gap). refB = backtracked point,
+// (oppP, oppB) = opposite-edge point, endBar = last chart bar the engine saw.
+tryCreateGap(TfState st, bool isHigh, float price, int bar, int refB, float oppP, int oppB, int endBar) =>
+    float top = isHigh ? oppP  : price
+    float bot = isHigh ? price : oppP
+    bool  ok  = true
+
+    // Candle validation: after the backtracked point, find the first bar that
+    // traded through the gap-forming level, then the deepest wick back into the
+    // gap before the gap-forming point.
+    if wickCheck != "Off"
+        int   s       = math.max(refB + 1, bar_index - MAX_BACK)
+        int   e       = bar - 1
+        bool  crossed = false
+        float rv      = na
+        if e >= s
+            for b = s to e
+                int off = bar_index - b
+                if not crossed
+                    crossed := isHigh ? low[off] < price : high[off] > price
+                else
+                    rv := isHigh ? (na(rv) ? high[off] : math.max(rv, high[off]))
+                                 : (na(rv) ? low[off]  : math.min(rv, low[off]))
+        bool intruded = not na(rv) and (isHigh ? rv > bot : rv < top)
+        if intruded
+            if wickCheck == "Reject"
+                ok := false
+            else
+                if isHigh
+                    bot := rv
+                else
+                    top := rv
+
+    ok := ok and top > bot
+
+    float h      = top - bot
+    float minAtr = st.isHtf ? htfMinAtr : ltfMinAtr
+    float maxAtr = st.isHtf ? htfMaxAtr : ltfMaxAtr
+    if ok and not na(st.atr) and st.atr > 0
+        if minAtr > 0 and h < st.atr * minAtr
+            ok := false
+        if maxAtr > 0 and h > st.atr * maxAtr
+            ok := false
+
+    if ok
+        Fvg f = Fvg.new(
+          bull       = not isHigh,
+          top        = top,
+          bottom     = bot,
+          c1Start    = oppB,
+          leftBar    = bar,
+          createdBar = endBar)
+        if not st.isHtf
+            // Tip so far: the most extreme price from candle 1 through confirmation.
+            float tp = na
+            if f.bull
+                [hp, hb] = highestIn(oppB, endBar)
+                tp := hp
+            else
+                [lp, lb] = lowestIn(oppB, endBar)
+                tp := lp
+            f.tip := na(tp) ? (f.bull ? top : bot) : tp
+        if array.size(st.fvgs) >= (st.isHtf ? htfMaxPerTf : ltfMaxCands)
+            deleteFvg(array.shift(st.fvgs))
+        if st.isHtf and showHtf
+            drawHtfFvg(st, f)
+        array.push(st.fvgs, f)
+
+// Record a structure point. The gap test runs first, against points that
+// already existed (MSM Sweepable's evalSweepable), so it never repaints.
+addPoint(TfState st, bool isHigh, float price, int bar, int endBar) =>
+    bool  gapOk = false
+    int   refB  = na
+    float oppP  = na
+    int   oppB  = na
+    int   n     = array.size(st.hist)
+    if n > 0
+        for i = n - 1 to 0
+            if maxBacktrack > 0 and n - i > maxBacktrack
+                break
+            SwingPoint p = array.get(st.hist, i)
+            if p.isHigh == isHigh and (isHigh ? p.price > price : p.price < price)
+                refB := p.bar
+                // Opposite point immediately before it. Points alternate, so this
+                // is i - 1; the walk only guards against a broken alternation.
+                if i > 0
+                    for j = i - 1 to 0
+                        SwingPoint q = array.get(st.hist, j)
+                        if q.isHigh != isHigh
+                            oppP := q.price
+                            oppB := q.bar
+                            break
+                if not na(oppP)
+                    gapOk := isHigh ? oppP > price : oppP < price
+                break
+
+    array.push(st.hist, SwingPoint.new(isHigh, price, bar))
+    while array.size(st.hist) > histLen
+        array.shift(st.hist)
+
+    if gapOk
+        tryCreateGap(st, isHigh, price, bar, refB, oppP, oppB, endBar)
+
+// ============================================================================
+// HTF STATE
+// ============================================================================
+
+var TfState s1 = newTf(h1Res, h1Sec, h1Ok, true, -1)
+var TfState s2 = newTf(h2Res, h2Sec, h2Ok, true, -1)
+var TfState s3 = newTf(h3Res, h3Sec, h3Ok, true, -1)
+var TfState s4 = newTf(h4Res, h4Sec, h4Ok, true, -1)
+var TfState s5 = newTf(h5Res, h5Sec, h5Ok, true, -1)
+var TfState s6 = newTf(h6Res, h6Sec, h6Ok, true, -1)
+
+var array<box>   sigBoxes  = array.new<box>()
+var array<label> sigLabels = array.new<label>()
+
+// ============================================================================
+// KEY LEVELS
+// ============================================================================
+
+lvlStyle = lvlStyleIn == "Solid" ? line.style_solid : lvlStyleIn == "Dashed" ? line.style_dashed : line.style_dotted
+LVL_LBL_OFF = 3                   // bars between the last bar and a level's name
+N_SLOTS     = 4                   // LTF timeframes
+
+var array<bool> slotOk = array.from(l1Ok, l2Ok, l3Ok, l4Ok)
+
+// One key level. Sweep / invalidation state is kept per LTF timeframe slot,
+// because "swept back in time" is measured in candles of that timeframe.
+type KeyLvl
+    string      name
+    float       price
+    bool        on                // enabled and has a price
+    int         since             // first chart bar the level is live
+    bool        forBull           // may be swept by bullish inversions (lows, opens, ...)
+    bool        forBear
+    array<int>  side              // per slot: 1 = price above the level, -1 = below, 0 = not yet known
+    array<int>  cross             // per slot: candles since price traded through, 0 = not crossing
+    array<bool> dead              // per slot: crossed and not swept back in time
+    line        ln    = na
+    label       lb    = na
+
+// Create a level that goes live on this bar. The line starts at bar x1 and
+// extends right until the drawing is ended. side0 seeds the original side
+// when it is known (session highs start with price below, lows above);
+// otherwise it is taken from the first candle that closes off the level.
+newKeyLvl(string name, bool on, float price, int x1, color col, bool forBull, bool forBear, int side0) =>
+    KeyLvl k = KeyLvl.new(name, price, on and not na(price), bar_index, forBull, forBear
+      , array.new<int>(N_SLOTS, side0), array.new<int>(N_SLOTS, 0), array.new<bool>(N_SLOTS, false))
+    if showLevels and k.on
+        k.ln := line.new(x1, price, x1 + 1, price, extend = extend.right
+          , color = col, style = lvlStyle, width = lvlWidth)
+        if lvlLabels
+            k.lb := label.new(bar_index + LVL_LBL_OFF, price, name, style = label.style_label_left
+              , color = color.new(col, 100), textcolor = col, size = size.tiny)
+    k
+
+// Stop drawing the level: cut its line at the previous bar and drop its
+// name. Safe to call more than once.
+endDrawing(KeyLvl k) =>
+    if not na(k.ln)
+        line.set_extend(k.ln, extend.none)
+        line.set_x2(k.ln, bar_index - 1)
+        k.ln := na
+    if not na(k.lb)
+        label.delete(k.lb)
+        k.lb := na
+
+retireAll(array<KeyLvl> a) =>
+    for k in a
+        endDrawing(k)
+    array.clear(a)
+
+// Keep live level names pinned just right of the last bar.
+moveLabels(array<KeyLvl> a) =>
+    for k in a
+        if not na(k.lb)
+            label.set_x(k.lb, bar_index + LVL_LBL_OFF)
+
+// Dead on every enabled LTF timeframe?
+allDead(KeyLvl k) =>
+    bool all = true
+    for i = 0 to N_SLOTS - 1
+        if array.get(slotOk, i) and not array.get(k.dead, i)
+            all := false
+    all
+
+// Advance level k by one completed candle of LTF slot. A candle that trades
+// through the level starts a crossing (candle 1); a close back on the
+// original side within sweepMaxBars candles is a sweep and clears it.
+stepLevel(KeyLvl k, int slot, int cStart, float cHigh, float cLow, float cClose) =>
+    if k.on and cStart >= k.since and not array.get(k.dead, slot)
+        int s = array.get(k.side, slot)
+        if s == 0
+            if cClose != k.price
+                array.set(k.side, slot, cClose > k.price ? 1 : -1)
+        else
+            int  c    = array.get(k.cross, slot)
+            bool thru = s == 1 ? cLow < k.price : cHigh > k.price
+            bool back = s == 1 ? cClose > k.price : cClose < k.price
+            if c > 0 or thru
+                c += 1
+            if c > 0 and back
+                c := 0
+            else if c >= sweepMaxBars
+                c := 0
+                if lvlInvalidate
+                    array.set(k.dead, slot, true)
+                    if allDead(k)
+                        endDrawing(k)
+                else
+                    array.set(k.side, slot, -s)
+            array.set(k.cross, slot, c)
+
+stepLevels(array<KeyLvl> a, int slot, int cStart, float cHigh, float cLow, float cClose) =>
+    for k in a
+        stepLevel(k, slot, cStart, cHigh, cLow, cClose)
+
+// Completed-session highs/lows for one session window. Index 0 = most recent.
+type Sess
+    string        name
+    int           keep            // completed sessions retained
+    bool          hiOn
+    bool          loOn
+    array<KeyLvl> hiLv
+    array<KeyLvl> loLv
+    color         col
+    float         curHi    = na
+    float         curLo    = na
+    int           curHiBar = na
+    int           curLoBar = na
+    bool          active   = false
+
+newSess(string name, int keep, bool hiOn, bool loOn, color col) =>
+    Sess.new(name, keep, hiOn, loOn, array.new<KeyLvl>(), array.new<KeyLvl>(), col)
+
+// Track the developing session and archive it on the first bar after it
+// ends; its high and low go live on that bar.
+updateSess(Sess s, bool inSess) =>
+    if inSess
+        if not s.active
+            s.curHi    := high
+            s.curLo    := low
+            s.curHiBar := bar_index
+            s.curLoBar := bar_index
+            s.active   := true
+        else
+            if high > s.curHi
+                s.curHi    := high
+                s.curHiBar := bar_index
+            if low < s.curLo
+                s.curLo    := low
+                s.curLoBar := bar_index
+    else if s.active
+        array.unshift(s.hiLv, newKeyLvl(s.name + " H", s.hiOn, s.curHi, s.curHiBar, s.col, false, true, -1))
+        array.unshift(s.loLv, newKeyLvl(s.name + " L", s.loOn, s.curLo, s.curLoBar, s.col, true, false, 1))
+        if array.size(s.hiLv) > s.keep
+            endDrawing(array.pop(s.hiLv))
+            endDrawing(array.pop(s.loLv))
+        s.active := false
+
+var Sess sAsia = newSess("Asia",   sessBack, asiaHiOn, asiaLoOn, asiaCol)
+var Sess sLdn  = newSess("LDN",    sessBack, ldnHiOn,  ldnLoOn,  ldnCol)
+var Sess sNy   = newSess("NY",     sessBack, nyHiOn,   nyLoOn,   nyCol)
+var Sess sPre  = newSess("PreMkt", 1,        preHiOn,  preLoOn,  preCol)
+
+inAsia = not na(time(timeframe.period, asiaSess, sessTz))
+inLdn  = not na(time(timeframe.period, ldnSess,  sessTz))
+inNy   = not na(time(timeframe.period, nySess,   sessTz))
+inPre  = not na(time(timeframe.period, preSess,  sessTz))
+
+// Current open plus the previous completed candle of W / M / 4h. lookahead_on
+// with [1] on the completed candle is the standard non-repainting form; the
+// current open is fixed from the period's first bar.
+[wOpen, pwO, pwH, pwL, pwC] = request.security(syminfo.tickerid, "W",   [open, open[1], high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+[mOpen, pmO, pmH, pmL, pmC] = request.security(syminfo.tickerid, "M",   [open, open[1], high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+[p4O, p4H, p4L, p4C]        = request.security(syminfo.tickerid, "240", [open[1], high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+
+// W / M / 4h levels, replaced each time their period rolls over. Opens,
+// closes and midpoints can be swept from either side.
+var array<KeyLvl> wLv  = array.new<KeyLvl>()
+var array<KeyLvl> mLv  = array.new<KeyLvl>()
+var array<KeyLvl> h4Lv = array.new<KeyLvl>()
+
+if timeframe.change("W")
+    retireAll(wLv)
+    array.push(wLv, newKeyLvl("WO",     woOn,  wOpen,              bar_index, openCol, true, true, 0))
+    array.push(wLv, newKeyLvl("PWO",    pwoOn, pwO,                bar_index, pwCol,   true, true, 0))
+    array.push(wLv, newKeyLvl("PWC",    pwcOn, pwC,                bar_index, pwCol,   true, true, 0))
+    array.push(wLv, newKeyLvl("PW Mid", pwmOn, math.avg(pwH, pwL), bar_index, pwCol,   true, true, 0))
+if timeframe.change("M")
+    retireAll(mLv)
+    array.push(mLv, newKeyLvl("MO",     moOn,  mOpen,              bar_index, openCol, true, true, 0))
+    array.push(mLv, newKeyLvl("PMO",    pmoOn, pmO,                bar_index, pmCol,   true, true, 0))
+    array.push(mLv, newKeyLvl("PMC",    pmcOn, pmC,                bar_index, pmCol,   true, true, 0))
+    array.push(mLv, newKeyLvl("PM Mid", pmmOn, math.avg(pmH, pmL), bar_index, pmCol,   true, true, 0))
+if timeframe.change("240")
+    retireAll(h4Lv)
+    array.push(h4Lv, newKeyLvl("P4H O",   p4oOn, p4O,                bar_index, p4Col, true, true, 0))
+    array.push(h4Lv, newKeyLvl("P4H C",   p4cOn, p4C,                bar_index, p4Col, true, true, 0))
+    array.push(h4Lv, newKeyLvl("P4H Mid", p4mOn, math.avg(p4H, p4L), bar_index, p4Col, true, true, 0))
+
+// Advance every key level by one completed candle of LTF slot.
+stepAllLevels(int slot, int cStart, float cHigh, float cLow, float cClose) =>
+    stepLevels(sAsia.hiLv, slot, cStart, cHigh, cLow, cClose)
+    stepLevels(sAsia.loLv, slot, cStart, cHigh, cLow, cClose)
+    stepLevels(sLdn.hiLv,  slot, cStart, cHigh, cLow, cClose)
+    stepLevels(sLdn.loLv,  slot, cStart, cHigh, cLow, cClose)
+    stepLevels(sNy.hiLv,   slot, cStart, cHigh, cLow, cClose)
+    stepLevels(sNy.loLv,   slot, cStart, cHigh, cLow, cClose)
+    stepLevels(sPre.hiLv,  slot, cStart, cHigh, cLow, cClose)
+    stepLevels(sPre.loLv,  slot, cStart, cHigh, cLow, cClose)
+    stepLevels(wLv,        slot, cStart, cHigh, cLow, cClose)
+    stepLevels(mLv,        slot, cStart, cHigh, cLow, cClose)
+    stepLevels(h4Lv,       slot, cStart, cHigh, cLow, cClose)
+
+// ============================================================================
+// LTF / MATCHING
+// ============================================================================
+
+// Does LTF gap f sit inside HTF gap z? The tip of the move must rest within
+// z (and optionally be z's most extreme price since confirmation), plus the
+// optional containment rule for the gap itself. z.ext covers chart bars up to
+// the inverting candle's last bar because HTF timeframes are updated first.
+fvgInside(Fvg f, Fvg z) =>
+    mid = math.avg(f.top, f.bottom)
+    bool gapOk = true
+    if containMode == "Overlap"
+        gapOk := f.bottom < z.top and f.top > z.bottom
+    else if containMode == "Fully Inside"
+        gapOk := f.top <= z.top and f.bottom >= z.bottom
+    else if containMode == "Midpoint Inside"
+        gapOk := mid <= z.top and mid >= z.bottom
+    bool extOk = not freshExt or na(z.ext) or (z.bull ? f.tip <= z.ext : f.tip >= z.ext)
+    f.tip <= z.top and f.tip >= z.bottom and gapOk and extOk
+
+// True when any of the just-inverted LTF gaps sits inside an active HTF gap of
+// timeframe h that points the same way as the inversion and was confirmed no
+// later than the LTF gap's candle-1 structure point. The LTF timeframe must be
+// strictly lower than the HTF timeframe.
+matchOne(TfState h, array<Fvg> cands, bool bullSig, int ltfSec) =>
+    bool hit = false
+    if h.on and ltfSec < h.sec and array.size(h.fvgs) > 0
+        for i = 0 to array.size(h.fvgs) - 1
+            Fvg z = array.get(h.fvgs, i)
+            if z.bull == bullSig and not z.broken
+                for j = 0 to array.size(cands) - 1
+                    Fvg f = array.get(cands, j)
+                    if z.createdBar <= f.c1Start and fvgInside(f, z)
+                        hit := true
+                        break
+            if hit
+                break
+    hit
+
+// Names of every HTF timeframe with a qualifying gap, joined with "/".
+htfMatchNames(array<Fvg> cands, bool bullSig, int ltfSec) =>
+    string out = ""
+    if matchOne(s1, cands, bullSig, ltfSec)
+        out := appendName(out, tfName(s1.name), "/")
+    if matchOne(s2, cands, bullSig, ltfSec)
+        out := appendName(out, tfName(s2.name), "/")
+    if matchOne(s3, cands, bullSig, ltfSec)
+        out := appendName(out, tfName(s3.name), "/")
+    if matchOne(s4, cands, bullSig, ltfSec)
+        out := appendName(out, tfName(s4.name), "/")
+    if matchOne(s5, cands, bullSig, ltfSec)
+        out := appendName(out, tfName(s5.name), "/")
+    if matchOne(s6, cands, bullSig, ltfSec)
+        out := appendName(out, tfName(s6.name), "/")
+    out
+
+// Append nm to a ", "-separated list unless it is already there.
+addUnique(string list, string nm) =>
+    str.contains(", " + list + ", ", ", " + nm + ", ") ? list : appendName(list, nm, ", ")
+
+// Did the move with tip f.tip sweep level k and close back on the side price
+// started on? The level must exist by the LTF gap's candle-1 structure point
+// and still be live on this LTF timeframe.
+isSweep(KeyLvl k, int slot, Fvg f, bool bullSig, float cClose) =>
+    bool ok = false
+    if k.on and (bullSig ? k.forBull : k.forBear) and k.since <= f.c1Start and not array.get(k.dead, slot)
+        int s = array.get(k.side, slot)
+        ok := bullSig ? s == 1 and f.tip < k.price and cClose > k.price : s == -1 and f.tip > k.price and cClose < k.price
+    ok
+
+// Session / premarket lows are swept by bullish inversions, highs by bearish.
+// Older sessions are tagged with their age, e.g. "Asia L(2)".
+sessSweeps(Sess s, string list, int slot, Fvg f, bool bullSig, float cClose) =>
+    string out = list
+    array<KeyLvl> a = bullSig ? s.loLv : s.hiLv
+    if array.size(a) > 0
+        for i = 0 to array.size(a) - 1
+            if isSweep(array.get(a, i), slot, f, bullSig, cClose)
+                out := addUnique(out, s.name + (bullSig ? " L" : " H") + (i > 0 ? "(" + str.tostring(i + 1) + ")" : ""))
+    out
+
+lvlSweeps(array<KeyLvl> a, string list, int slot, Fvg f, bool bullSig, float cClose) =>
+    string out = list
+    for k in a
+        if isSweep(k, slot, f, bullSig, cClose)
+            out := addUnique(out, k.name)
+    out
+
+// Names of every enabled key level swept by any of the candidates.
+sweepNames(array<Fvg> cands, bool bullSig, float cClose, int slot) =>
+    string out = ""
+    for f in cands
+        out := sessSweeps(sAsia, out, slot, f, bullSig, cClose)
+        out := sessSweeps(sLdn,  out, slot, f, bullSig, cClose)
+        out := sessSweeps(sNy,   out, slot, f, bullSig, cClose)
+        out := sessSweeps(sPre,  out, slot, f, bullSig, cClose)
+        out := lvlSweeps(wLv,  out, slot, f, bullSig, cClose)
+        out := lvlSweeps(mLv,  out, slot, f, bullSig, cClose)
+        out := lvlSweeps(h4Lv, out, slot, f, bullSig, cClose)
+    out
+
+// True when an unbroken HTF FVG of timeframe h opposing the signal overlaps
+// the price range [lo, hi]. In "Untouched Only" scope a touched FVG is
+// ignored. touched reflects price up to the inverting candle's last bar
+// because HTF timeframes are updated first.
+opposingIn(TfState h, bool bullSig, float lo, float hi) =>
+    bool near = false
+    if h.on
+        for z in h.fvgs
+            if z.bull != bullSig and not z.broken and (oppScope == "All Unbroken" or not z.touched) and z.bottom <= hi and z.top >= lo
+                near := true
+                break
+    near
+
+// 1:1 room check: the range from the close out to one tip-to-close distance
+// beyond it must be free of opposing HTF FVGs on every enabled HTF.
+roomFor1R(Fvg f, bool bullSig, float cClose) =>
+    float risk = math.abs(cClose - f.tip)
+    float lo   = bullSig ? cClose : cClose - risk
+    float hi   = bullSig ? cClose + risk : cClose
+    not (opposingIn(s1, bullSig, lo, hi) or opposingIn(s2, bullSig, lo, hi) or opposingIn(s3, bullSig, lo, hi)
+      or opposingIn(s4, bullSig, lo, hi) or opposingIn(s5, bullSig, lo, hi) or opposingIn(s6, bullSig, lo, hi))
+
+// Tooltip text for one LTF timeframe and direction, or "" when nothing
+// qualifies. Candidates failing the 1:1 filter are discarded first, so each
+// reported match belongs to a candidate with room for 1R.
+signalText(TfState st, array<Fvg> cands, bool bullSig, float cClose) =>
+    string out = ""
+    if array.size(cands) > 0
+        array<Fvg> ok = array.new<Fvg>()
+        for f in cands
+            if not oppFilter or roomFor1R(f, bullSig, cClose)
+                array.push(ok, f)
+        if array.size(ok) > 0
+            string htfNames = htfMatchNames(ok, bullSig, st.sec)
+            string swept    = useSweeps ? sweepNames(ok, bullSig, cClose, st.slot) : ""
+            string parts    = htfNames != "" ? "in " + htfNames : ""
+            if swept != ""
+                parts := appendName(parts, "swept " + swept, " + ")
+            if parts != ""
+                out := tfName(st.name) + " " + parts
+    out
+
+// ============================================================================
+// SIGNALS
+// ============================================================================
+
+// Outline the LTF candle that completed the inversion: chart bars cStart
+// through endBar. Time coordinates let the box wrap single-bar candles.
+drawSignalBox(bool bullSig, int cStart, int endBar, float hi, float lo) =>
+    col = bullSig ? sigBullCol : sigBearCol
+    int tLeft  = barTime(cStart)
+    int tRight = barTime(endBar)
+    if not na(tLeft) and not na(tRight)
+        b = box.new(tLeft - halfMs, hi, tRight + halfMs, lo
+          , xloc = xloc.bar_time, border_color = col, border_width = 1
+          , bgcolor = color.new(col, sigBoxTransp))
+        array.push(sigBoxes, b)
+        if array.size(sigBoxes) > maxSignals
+            box.delete(array.shift(sigBoxes))
+
+// Small dot below (bull) / above (bear) the inverting candle, drawn as a
+// bullet character because label.style_circle bottoms out too large. The
+// timeframe summary is kept as a hover tooltip.
+drawSignalDot(bool bullSig, string txt, float y, int x) =>
+    col = bullSig ? sigBullCol : sigBearCol
+    off = dotOffset * atrVal
+    l = label.new(x, bullSig ? y - off : y + off, "•"
+      , style = label.style_none, textcolor = col, size = dotSz, tooltip = txt)
+    array.push(sigLabels, l)
+    if array.size(sigLabels) > maxSignals
+        label.delete(array.shift(sigLabels))
+
+// An LTF candle (chart bars cStart..endBar) just closed: check tracked LTF
+// gaps for inversions, advance the key levels, and turn every inversion that
+// lands inside a qualifying HTF gap or sweeps a key level into a signal. Runs
+// before the engine sees this candle, so a gap confirmed by this candle cannot
+// invert on it.
+ltfCandleClosed(TfState st, int endBar, int cStart, float cHigh, float cLow, float cClose) =>
+    array<Fvg> invBull = array.new<Fvg>()   // LTF gaps that just inverted bullish
+    array<Fvg> invBear = array.new<Fvg>()
+    if array.size(st.fvgs) > 0
+        for i = array.size(st.fvgs) - 1 to 0
+            Fvg f = array.get(st.fvgs, i)
+            f.age := f.age + 1
+            f.tip := f.bull ? math.max(f.tip, cHigh) : math.min(f.tip, cLow)
+            // Inversion needs the LTF candle to CLOSE beyond the gap's far
+            // edge; a wick through it does not count.
+            bool inverted = f.bull ? cClose < f.bottom : cClose > f.top
+            if inverted
+                if f.bull
+                    array.push(invBear, f)
+                else
+                    array.push(invBull, f)
+                array.remove(st.fvgs, i)
+            else if ltfMaxAge > 0 and f.age >= ltfMaxAge
+                array.remove(st.fvgs, i)
+    // Key levels see this candle before sweep matching, so their live / dead
+    // state includes it.
+    stepAllLevels(st.slot, cStart, cHigh, cLow, cClose)
+    st.bullTxt := signalText(st, invBull, true, cClose)
+    if st.bullTxt != ""
+        st.bullY  := cLow
+        st.sigBar := endBar
+        if drawSigBox
+            drawSignalBox(true, cStart, endBar, cHigh, cLow)
+    st.bearTxt := signalText(st, invBear, false, cClose)
+    if st.bearTxt != ""
+        st.bearY  := cHigh
+        st.sigBar := endBar
+        if drawSigBox
+            drawSignalBox(false, cStart, endBar, cHigh, cLow)
+
+// ============================================================================
+// STRUCTURE ENGINE (MSM V9, Better FVGs V1)
+// ============================================================================
+
+// Run MSM V9's point-producing state machine on one completed candle whose last
+// chart bar is endBar. Extremes are scanned over chart bars, exactly like MSM's
+// findLowestBetween / findHighestBetween (which exclude the valid level's own bar).
+closeCandle(TfState st, int endBar) =>
+    float o = st.cO
+    float h = st.cH
+    float l = st.cL
+    float c = st.cC
+
+    st.closedNow := true
+    st.closedC   := c
+
+    if not st.isHtf
+        ltfCandleClosed(st, endBar, st.cStart, h, l, c)
+
+    float tr = na(st.pC) ? h - l : math.max(h - l, math.abs(h - st.pC), math.abs(l - st.pC))
+    st.atr := na(st.atr) ? tr : (st.atr * (tfAtrLen - 1) + tr) / tfAtrLen
+
+    bool bearBreakdown = c < o and c < st.pL      // false while pL is na
+    bool bullBreakout  = c > o and c > st.pH
+
+    if not st.ready
+        // Initialisation: first bearish breakdown -> highest high in history.
+        if bearBreakdown
+            [hp, hb] = highestIn(0, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.ready    := true
+                st.lookLow  := true
+                addPoint(st, true, hp, hb, endBar)
+    else if st.lookLow
+        // Bullish BOS (close above the valid high) or a bullish breakout candle
+        // confirms the low of the pullback.
+        if (not na(st.vHigh) and not na(st.vLow) and c > st.vHigh) or bullBreakout
+            [lp, lb] = lowestIn(st.vHighBar + 1, endBar)
+            if not na(lp)
+                st.vLow     := lp
+                st.vLowBar  := lb
+                st.lookLow  := false
+                st.lookHigh := true
+                addPoint(st, false, lp, lb, endBar)
+    else if st.lookHigh
+        if (not na(st.vLow) and not na(st.vHigh) and c < st.vLow) or bearBreakdown
+            [hp, hb] = highestIn(st.vLowBar + 1, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.lookHigh := false
+                st.lookLow  := true
+                addPoint(st, true, hp, hb, endBar)
+
+    st.pH := h
+    st.pL := l
+    st.pC := c
+
+// ---- HTF gap tracking ------------------------------------------------------
+
+// Touch / break tracking and right-edge extension for HTF zones. Runs after
+// this bar's candle (if any) closed, so a gap is tracked from the bar after it
+// was confirmed.
+updateHtf(TfState st) =>
+    if array.size(st.fvgs) > 0
+        for i = array.size(st.fvgs) - 1 to 0
+            Fvg f = array.get(st.fvgs, i)
+            if not f.broken and bar_index > f.createdBar
+                f.ext := f.bull ? (na(f.ext) ? low : math.min(f.ext, low)) : (na(f.ext) ? high : math.max(f.ext, high))
+                bool brokeNow = false
+                if htfBreakMode == "Wick"
+                    brokeNow := f.bull ? low < f.bottom : high > f.top
+                else if htfBreakMode == "Chart Close"
+                    brokeNow := f.bull ? close < f.bottom : close > f.top
+                else if st.closedNow
+                    brokeNow := f.bull ? st.closedC < f.bottom : st.closedC > f.top
+                if not f.touched
+                    if high >= f.bottom and low <= f.top
+                        f.touched := true
+                        if htfFade
+                            markTouched(f)
+                if brokeNow
+                    f.broken := true
+                    if htfKeepBroken
+                        markBroken(f)
+                    else
+                        array.remove(st.fvgs, i)
+                        deleteFvg(f)
+                else
+                    if not na(f.bx)
+                        box.set_right(f.bx, bar_index + htfExtend)
+                    if not na(f.lbl)
+                        label.set_x(f.lbl, bar_index + htfExtend)
+
+// Advance one timeframe by one chart bar.
+//   newPeriod    = first chart bar of a new candle of this timeframe
+//   lastOfPeriod = confirmed last chart bar of the current candle
+processTf(TfState st, bool newPeriod, bool lastOfPeriod) =>
+    st.closedNow := false
+    st.bullTxt   := ""
+    st.bearTxt   := ""
+    st.bullY     := na
+    st.bearY     := na
+    st.sigBar    := na
+    if st.on
+        if newPeriod or na(st.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if st.cOpen
+                closeCandle(st, bar_index - 1)
+            st.cO     := open
+            st.cH     := high
+            st.cL     := low
+            st.cC     := close
+            st.cStart := bar_index
+            st.cOpen  := true
+        else if st.cOpen
+            st.cH := math.max(st.cH, high)
+            st.cL := math.min(st.cL, low)
+            st.cC := close
+        if st.cOpen and lastOfPeriod
+            closeCandle(st, bar_index)
+            st.cOpen := false
+        if st.isHtf
+            updateHtf(st)
+
+minNa(float a, float b) =>
+    na(a) ? b : na(b) ? a : math.min(a, b)
+
+maxNa(float a, float b) =>
+    na(a) ? b : na(b) ? a : math.max(a, b)
+
+// ============================================================================
+// LTF STATE
+// ============================================================================
+
+var TfState t1 = newTf(l1Res, l1Sec, l1Ok, false, 0)
+var TfState t2 = newTf(l2Res, l2Sec, l2Ok, false, 1)
+var TfState t3 = newTf(l3Res, l3Sec, l3Ok, false, 2)
+var TfState t4 = newTf(l4Res, l4Sec, l4Ok, false, 3)
+
+// Series calls at global scope so they run on every bar. On the chart
+// timeframe timeframe.change() fires on every bar.
+hn1 = timeframe.change(h1Res)
+hn2 = timeframe.change(h2Res)
+hn3 = timeframe.change(h3Res)
+hn4 = timeframe.change(h4Res)
+hn5 = timeframe.change(h5Res)
+hn6 = timeframe.change(h6Res)
+ln1 = timeframe.change(l1Res)
+ln2 = timeframe.change(l2Res)
+ln3 = timeframe.change(l3Res)
+ln4 = timeframe.change(l4Res)
+
+hc1 = time_close(h1Res)
+hc2 = time_close(h2Res)
+hc3 = time_close(h3Res)
+hc4 = time_close(h4Res)
+hc5 = time_close(h5Res)
+hc6 = time_close(h6Res)
+lc1 = time_close(l1Res)
+lc2 = time_close(l2Res)
+lc3 = time_close(l3Res)
+lc4 = time_close(l4Res)
+
+isLast(int tc) =>
+    barstate.isconfirmed and not na(tc) and time_close >= tc
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+// HTF first: matching on an LTF candle closing on this bar then sees every HTF
+// gap's touched / broken / extreme state through this bar, i.e. through the
+// inverting candle's last bar. An HTF gap confirmed on this bar cannot match
+// (it postdates every LTF gap's candle-1 point).
+processTf(s1, hn1, isLast(hc1))
+processTf(s2, hn2, isLast(hc2))
+processTf(s3, hn3, isLast(hc3))
+processTf(s4, hn4, isLast(hc4))
+processTf(s5, hn5, isLast(hc5))
+processTf(s6, hn6, isLast(hc6))
+
+processTf(t1, ln1, isLast(lc1))
+processTf(t2, ln2, isLast(lc2))
+processTf(t3, ln3, isLast(lc3))
+processTf(t4, ln4, isLast(lc4))
+
+// Sessions archive on the first bar after they end, so a session level always
+// postdates the candles it was built from.
+updateSess(sAsia, inAsia)
+updateSess(sLdn,  inLdn)
+updateSess(sNy,   inNy)
+updateSess(sPre,  inPre)
+
+if barstate.islast
+    moveLabels(sAsia.hiLv)
+    moveLabels(sAsia.loLv)
+    moveLabels(sLdn.hiLv)
+    moveLabels(sLdn.loLv)
+    moveLabels(sNy.hiLv)
+    moveLabels(sNy.loLv)
+    moveLabels(sPre.hiLv)
+    moveLabels(sPre.loLv)
+    moveLabels(wLv)
+    moveLabels(mLv)
+    moveLabels(h4Lv)
+
+// One dot per direction per bar, combining every LTF timeframe that fired.
+bullTxt = appendName(appendName(appendName(t1.bullTxt, t2.bullTxt, "\n"), t3.bullTxt, "\n"), t4.bullTxt, "\n")
+bearTxt = appendName(appendName(appendName(t1.bearTxt, t2.bearTxt, "\n"), t3.bearTxt, "\n"), t4.bearTxt, "\n")
+bullY   = minNa(minNa(t1.bullY, t2.bullY), minNa(t3.bullY, t4.bullY))
+bearY   = maxNa(maxNa(t1.bearY, t2.bearY), maxNa(t3.bearY, t4.bearY))
+sigX    = int(maxNa(maxNa(t1.sigBar, t2.sigBar), maxNa(t3.sigBar, t4.sigBar)))
+
+bullSignal = bullTxt != ""
+bearSignal = bearTxt != ""
+
+if drawSigDot
+    if bullSignal
+        drawSignalDot(true, bullTxt, bullY, sigX)
+    if bearSignal
+        drawSignalDot(false, bearTxt, bearY, sigX)
+
+// ============================================================================
+// SKIPPED TIMEFRAME NOTICE
+// ============================================================================
+
+skipped = ""
+skipped := h1On and not h1Ok ? appendName(skipped, tfName(h1Res), ", ") : skipped
+skipped := h2On and not h2Ok ? appendName(skipped, tfName(h2Res), ", ") : skipped
+skipped := h3On and not h3Ok ? appendName(skipped, tfName(h3Res), ", ") : skipped
+skipped := h4On and not h4Ok ? appendName(skipped, tfName(h4Res), ", ") : skipped
+skipped := h5On and not h5Ok ? appendName(skipped, tfName(h5Res), ", ") : skipped
+skipped := h6On and not h6Ok ? appendName(skipped, tfName(h6Res), ", ") : skipped
+skipped := l1On and not l1Ok ? appendName(skipped, tfName(l1Res), ", ") : skipped
+skipped := l2On and not l2Ok ? appendName(skipped, tfName(l2Res), ", ") : skipped
+skipped := l3On and not l3Ok ? appendName(skipped, tfName(l3Res), ", ") : skipped
+skipped := l4On and not l4Ok ? appendName(skipped, tfName(l4Res), ", ") : skipped
+
+var table notice = na
+if barstate.islast and skipped != ""
+    if na(notice)
+        notice := table.new(position.top_right, 1, 1)
+    table.cell(notice, 0, 0, "Skipped (below chart TF): " + skipped
+      , text_color = color.gray, text_size = size.small)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(bullSignal, "Bullish IFVG Reversal", "LTF structure IFVG inverted bullish inside an HTF structure FVG or after a key level sweep")
+alertcondition(bearSignal, "Bearish IFVG Reversal", "LTF structure IFVG inverted bearish inside an HTF structure FVG or after a key level sweep")
+alertcondition(bullSignal or bearSignal, "Any IFVG Reversal", "LTF structure IFVG inverted inside an HTF structure FVG or after a key level sweep")
+
+if dynAlerts
+    if bullSignal
+        alert("Bullish IFVG reversal " + syminfo.ticker + ": " + str.replace_all(bullTxt, "\n", "; "), alert.freq_once_per_bar)
+    if bearSignal
+        alert("Bearish IFVG reversal " + syminfo.ticker + ": " + str.replace_all(bearTxt, "\n", "; "), alert.freq_once_per_bar)
