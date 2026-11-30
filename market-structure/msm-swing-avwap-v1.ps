@@ -1,0 +1,373 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("MSM Swing AVWAP V1 [SB]", "MSM AVWAP [SB]", overlay = true, format = format.price
+  , max_bars_back       = 5000
+  , max_polylines_count = 100)
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+//
+// Anchored VWAPs from MSM V9 structure points, drawn the way Electrified's
+// "Auto AVWAP" draws its lines, but with MSM deciding where the anchors go.
+//
+// AVWAP maths (same as Auto AVWAP): from the anchor bar onwards,
+//   AVWAP = Σ(src × volume) / Σ(volume)
+// where src = high for anchors on a high and low for anchors on a low
+// ("Use High/Low", default), or hlc3 for both.
+//
+// Anchors:
+//   Confirmed — the last N structure highs and the last N structure lows. #1 is
+//     the most recent. A point is only known once MSM confirms it, some bars
+//     after its extreme, so at confirmation the sums are back-filled from the
+//     anchor bar; that back-filled stretch is optionally drawn as a dotted
+//     polyline (it was not visible in real time). Plots start at confirmation.
+//   Pending — the template's "Next" line: the extreme MSM would confirm next
+//     (highest high since the last structure low while it seeks a high, lowest
+//     low since the last structure high while it seeks a low). Re-anchors every
+//     time that extreme is exceeded.
+//
+// Lines are plotted as circles, like the template, so a slot moving to a newer
+// anchor does not draw a connecting jump.
+//
+// Structure engine: the point-producing part of MSM V9's state machine (the
+// Better FVGs V1 engine) run on candles of the structure timeframe, aggregated
+// locally from chart bars. Anchors always land on the exact chart bar of the
+// swing extreme. Back-fill is limited to the last 5000 chart bars.
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+grpStr = "Structure"
+structTf = input.timeframe("", "Structure Timeframe", group = grpStr, tooltip = "Timeframe the MSM engine runs on. Blank = chart timeframe. Must be the chart timeframe or higher. The AVWAP itself is always accumulated over chart bars.")
+
+grpV = "Anchored VWAP"
+useHiLow     = input.bool(true, "Use High/Low instead of HLC3", group = grpV, tooltip = "When on, AVWAPs anchored on a high use the high of each bar and AVWAPs anchored on a low use the low. When off, both use HLC3.")
+useOpen      = input.bool(true, "Use open instead of close for alerts", group = grpV, tooltip = "The open is more confirmative of a breakout, as live values are based on the close and can be transient.")
+slots        = input.int(2, "Swing Highs / Lows To Track", minval = 1, maxval = 5, group = grpV, tooltip = "AVWAPs from the last N confirmed structure highs and the last N confirmed structure lows. #1 = most recent.")
+showPending  = input.bool(true, "Show Pending Swing AVWAP", group = grpV, tooltip = "AVWAP from the extreme MSM would confirm next. Re-anchors whenever that extreme is exceeded.")
+showBackfill = input.bool(true, "Back-fill From Anchor", group = grpV, tooltip = "Draw the AVWAP between the anchor bar and the bar the swing was confirmed on as a dotted line. That stretch was not visible in real time. Max 100 back-fills are kept on the chart.")
+
+grpSty = "Style"
+hiCol      = input.color(color.red,   "High AVWAPs", inline = "c", group = grpSty)
+loCol      = input.color(color.green, "Low AVWAPs",  inline = "c", group = grpSty)
+transp1    = input.int(50, "Latest Transparency", minval = 0, maxval = 100, group = grpSty)
+transpStep = input.int(10, "Extra Transparency per Older Swing", minval = 0, maxval = 50, group = grpSty)
+pendTransp = input.int(75, "Pending Transparency", minval = 0, maxval = 100, group = grpSty)
+width1     = input.int(2, "Latest Width", minval = 1, maxval = 5, group = grpSty)
+widthOld   = input.int(1, "Older / Pending Width", minval = 1, maxval = 5, group = grpSty)
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+// Running VWAP sums from one anchor bar.
+type Anchor
+    float price
+    int   bar
+    float sumPV = 0.0
+    float sumV  = 0.0
+
+// Candle aggregation + MSM state machine + anchors.
+type Engine
+    bool          on
+    // developing candle
+    float         cO       = na
+    float         cH       = na
+    float         cL       = na
+    float         cC       = na
+    int           cStart   = na
+    bool          cOpen    = false
+    // previous completed candle
+    float         pH       = na
+    float         pL       = na
+    // MSM state machine
+    bool          ready    = false
+    bool          lookLow  = false
+    bool          lookHigh = false
+    float         vHigh    = na
+    float         vLow     = na
+    int           vHighBar = na
+    int           vLowBar  = na
+    // anchors, newest first
+    array<Anchor> highs
+    array<Anchor> lows
+    Anchor        pendHigh = na
+    Anchor        pendLow  = na
+    // per-bar events
+    bool          evHigh   = false
+    bool          evLow    = false
+
+// ============================================================================
+// CONSTANTS
+// ============================================================================
+
+MAX_BACK = 4999                   // deepest history offset any scan uses
+
+// Kept inline so it stays "simple string" for timeframe.change() / time_close().
+tfRes    = structTf == "" ? timeframe.period : structTf
+chartSec = timeframe.in_seconds(timeframe.period)
+tfOk     = timeframe.in_seconds(tfRes) >= chartSec
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+// Highest high over chart bars [fromBar, toBar]; ties go to the most recent bar
+// (same as MSM's findHighestBetween).
+highestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float h = high[bar_index - b]
+            if na(best) or h > best
+                best    := h
+                bestBar := b
+    [best, bestBar]
+
+lowestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float l = low[bar_index - b]
+            if na(best) or l < best
+                best    := l
+                bestBar := b
+    [best, bestBar]
+
+// ============================================================================
+// AVWAP
+// ============================================================================
+
+vwapSrc(bool isHigh, int off) =>
+    useHiLow ? (isHigh ? high[off] : low[off]) : hlc3[off]
+
+avwap(Anchor a) =>
+    float r = na
+    if not na(a)
+        if a.sumV > 0
+            r := a.sumPV / a.sumV
+    r
+
+// Add the current bar to an anchor's sums.
+accumulate(Anchor a, bool isHigh) =>
+    if not na(a)
+        float v = nz(volume)
+        a.sumPV := a.sumPV + vwapSrc(isHigh, 0) * v
+        a.sumV  := a.sumV + v
+
+// New anchor with its sums back-filled over [bar, bar_index - 1]; the current
+// bar is added by accumulate() in the main loop like every other anchor.
+newAnchor(bool isHigh, float price, int bar, color col, bool drawFill) =>
+    Anchor a = Anchor.new(price, bar)
+    array<chart.point> pts = array.new<chart.point>()
+    int lo = math.max(bar, bar_index - MAX_BACK)
+    if bar_index - 1 >= lo
+        for b = lo to bar_index - 1
+            int   off = bar_index - b
+            float v   = nz(volume[off])
+            a.sumPV := a.sumPV + vwapSrc(isHigh, off) * v
+            a.sumV  := a.sumV + v
+            if drawFill and a.sumV > 0
+                array.push(pts, chart.point.from_index(b, a.sumPV / a.sumV))
+    if drawFill and array.size(pts) > 1
+        polyline.new(pts, line_color = col, line_style = line.style_dotted, line_width = 1)
+    a
+
+// ============================================================================
+// STRUCTURE ENGINE
+// ============================================================================
+
+newEngine(bool on) =>
+    Engine.new(on = on, highs = array.new<Anchor>(), lows = array.new<Anchor>())
+
+// A structure point is confirmed: anchor a new AVWAP on it.
+addPoint(Engine st, bool isHigh, float price, int bar) =>
+    Anchor a = newAnchor(isHigh, price, bar, color.new(isHigh ? hiCol : loCol, transp1), showBackfill)
+    array<Anchor> arr = isHigh ? st.highs : st.lows
+    array.unshift(arr, a)
+    if array.size(arr) > slots
+        array.pop(arr)
+    if isHigh
+        st.evHigh   := true
+        st.pendHigh := na
+    else
+        st.evLow   := true
+        st.pendLow := na
+
+// Run MSM V9's point-producing state machine on one completed candle whose last
+// chart bar is endBar. Extremes are scanned over chart bars, exactly like MSM's
+// findLowestBetween / findHighestBetween (which exclude the valid level's own bar).
+closeCandle(Engine st, int endBar) =>
+    float o = st.cO
+    float h = st.cH
+    float l = st.cL
+    float c = st.cC
+
+    bool bearBreakdown = c < o and c < st.pL      // false while pL is na
+    bool bullBreakout  = c > o and c > st.pH
+
+    if not st.ready
+        // Initialisation: first bearish breakdown -> highest high in history.
+        if bearBreakdown
+            [hp, hb] = highestIn(0, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.ready    := true
+                st.lookLow  := true
+                addPoint(st, true, hp, hb)
+    else if st.lookLow
+        // Bullish BOS (close above the valid high) or a bullish breakout candle
+        // confirms the low of the pullback.
+        if (not na(st.vHigh) and not na(st.vLow) and c > st.vHigh) or bullBreakout
+            [lp, lb] = lowestIn(st.vHighBar + 1, endBar)
+            if not na(lp)
+                st.vLow     := lp
+                st.vLowBar  := lb
+                st.lookLow  := false
+                st.lookHigh := true
+                addPoint(st, false, lp, lb)
+    else if st.lookHigh
+        if (not na(st.vLow) and not na(st.vHigh) and c < st.vLow) or bearBreakdown
+            [hp, hb] = highestIn(st.vLowBar + 1, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.lookHigh := false
+                st.lookLow  := true
+                addPoint(st, true, hp, hb)
+
+    st.pH := h
+    st.pL := l
+
+// Advance the engine by one chart bar.
+//   newPeriod    = first chart bar of a new structure-TF candle
+//   lastOfPeriod = confirmed last chart bar of the current candle
+processTf(Engine st, bool newPeriod, bool lastOfPeriod) =>
+    st.evHigh := false
+    st.evLow  := false
+    if st.on
+        if newPeriod or na(st.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if st.cOpen
+                closeCandle(st, bar_index - 1)
+            st.cO     := open
+            st.cH     := high
+            st.cL     := low
+            st.cC     := close
+            st.cStart := bar_index
+            st.cOpen  := true
+        else if st.cOpen
+            st.cH := math.max(st.cH, high)
+            st.cL := math.min(st.cL, low)
+            st.cC := close
+        if st.cOpen and lastOfPeriod
+            closeCandle(st, bar_index)
+            st.cOpen := false
+
+// Keep the pending anchor on the extreme MSM would confirm next. Seeded (with
+// back-fill) right after a point is confirmed, then moved to the current bar
+// whenever it is matched or exceeded (ties go to the most recent bar, as in MSM).
+updatePending(Engine st) =>
+    if st.ready
+        if st.lookHigh
+            st.pendLow := na
+            if na(st.pendHigh)
+                [hp, hb] = highestIn(st.vLowBar + 1, bar_index - 1)
+                if not na(hp)
+                    st.pendHigh := newAnchor(true, hp, hb, na, false)
+            if na(st.pendHigh)
+                st.pendHigh := Anchor.new(high, bar_index)
+            else if high >= st.pendHigh.price
+                st.pendHigh := Anchor.new(high, bar_index)
+        else if st.lookLow
+            st.pendHigh := na
+            if na(st.pendLow)
+                [lp, lb] = lowestIn(st.vHighBar + 1, bar_index - 1)
+                if not na(lp)
+                    st.pendLow := newAnchor(false, lp, lb, na, false)
+            if na(st.pendLow)
+                st.pendLow := Anchor.new(low, bar_index)
+            else if low <= st.pendLow.price
+                st.pendLow := Anchor.new(low, bar_index)
+
+// AVWAP of slot i (0 = most recent), na when the slot is empty.
+slotVal(array<Anchor> arr, int i) =>
+    float r = na
+    if i < array.size(arr)
+        r := avwap(array.get(arr, i))
+    r
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+var Engine eng = newEngine(tfOk)
+
+newP  = timeframe.change(tfRes)
+tcP   = time_close(tfRes)
+lastP = barstate.isconfirmed and not na(tcP) and time_close >= tcP
+
+processTf(eng, newP, lastP)
+if showPending
+    updatePending(eng)
+
+if array.size(eng.highs) > 0
+    for i = 0 to array.size(eng.highs) - 1
+        accumulate(array.get(eng.highs, i), true)
+if array.size(eng.lows) > 0
+    for i = 0 to array.size(eng.lows) - 1
+        accumulate(array.get(eng.lows, i), false)
+accumulate(eng.pendHigh, true)
+accumulate(eng.pendLow, false)
+
+// ============================================================================
+// PLOTS
+// ============================================================================
+
+hiC(int i) => color.new(hiCol, math.min(100, transp1 + i * transpStep))
+loC(int i) => color.new(loCol, math.min(100, transp1 + i * transpStep))
+
+plot(showPending ? avwap(eng.pendHigh) : na, "High Pending", color.new(hiCol, pendTransp), widthOld, plot.style_circles)
+plot(showPending ? avwap(eng.pendLow)  : na, "Low Pending",  color.new(loCol, pendTransp), widthOld, plot.style_circles)
+
+plot(slotVal(eng.highs, 4), "High #5", hiC(4), widthOld, plot.style_circles)
+plot(slotVal(eng.highs, 3), "High #4", hiC(3), widthOld, plot.style_circles)
+plot(slotVal(eng.highs, 2), "High #3", hiC(2), widthOld, plot.style_circles)
+plot(slotVal(eng.highs, 1), "High #2", hiC(1), widthOld, plot.style_circles)
+plot(slotVal(eng.highs, 0), "High #1", hiC(0), width1,   plot.style_circles)
+
+plot(slotVal(eng.lows, 4), "Low #5", loC(4), widthOld, plot.style_circles)
+plot(slotVal(eng.lows, 3), "Low #4", loC(3), widthOld, plot.style_circles)
+plot(slotVal(eng.lows, 2), "Low #3", loC(2), widthOld, plot.style_circles)
+plot(slotVal(eng.lows, 1), "Low #2", loC(1), widthOld, plot.style_circles)
+plot(slotVal(eng.lows, 0), "Low #1", loC(0), width1,   plot.style_circles)
+
+// ============================================================================
+// NOTICE
+// ============================================================================
+
+var table info = table.new(position.top_right, 1, 1)
+if barstate.islast and not tfOk
+    table.cell(info, 0, 0, "Structure timeframe " + tfRes + " is below the chart timeframe — nothing drawn", text_color = color.gray, text_size = size.small)
+
+// ============================================================================
+// ALERTS (same conditions as Auto AVWAP, on the most recent high / low AVWAP)
+// ============================================================================
+
+alertValue = useOpen ? open : close
+resistance = alertValue - slotVal(eng.highs, 0)
+support    = alertValue - slotVal(eng.lows, 0)
+
+alertcondition(resistance > 0 or support < 0, title = "Breakout (▲▼)",       message = "Breakout ({{ticker}} {{interval}})")
+alertcondition(resistance > 0,                title = "Resistance Broken ▲", message = "Resistance Broken ▲ ({{ticker}} {{interval}})")
+alertcondition(support < 0,                   title = "Support Broken ▼",    message = "Support Broken ▼ ({{ticker}} {{interval}})")
+alertcondition(eng.evHigh or eng.evLow,       title = "New Swing Anchor",    message = "New MSM swing AVWAP anchor ({{ticker}} {{interval}})")
