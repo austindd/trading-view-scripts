@@ -1,0 +1,1107 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("Horizontal Box Grid V2 Crypto [SB]", "HBG Crypto [SB]", overlay=true, max_boxes_count=500, calc_bars_count=1)
+
+// Draws a grid of horizontal boxes (N above + anchor box + N below) that
+// extend right from an anchor time. Settings are stored per ticker in up to
+// 100 slots; only the first enabled slot whose ticker matches the chart's
+// symbol is drawn.
+// Crypto copy: the script does nothing unless the chart symbol's type
+// (syminfo.type) is one of: crypto. Run one copy per asset
+// group for 100 tickers each.
+//
+// Load speed:
+//   - calc_bars_count=1: the script executes on a single bar instead of the
+//     whole chart history. The grid uses xloc.bar_time, so boxes anchored
+//     before that bar still render at their anchor time.
+//   - Each slot's inputs are passed straight into one `var` GridSlot, so a
+//     slot is a single global variable (Pine caps variables per scope) and its
+//     object is built once. Slots for other tickers cost one string compare
+//     each on that one bar; only the matching slot draws anything.
+//
+// Generated file: every slot block is identical except its index.
+
+////////////////////////////////////////////////////////////////////////////////
+//// Types & Inputs
+////////////////////////////////////////////////////////////////////////////////
+
+type GridSlot
+    bool   enabled
+    string sym
+    int    anchorTime
+    float  anchorPrice
+    float  height
+    float  step
+    color  fillCol
+    color  borderCol
+
+grpGlobal = "Global Settings"
+groupOnly    = input.bool(true, "Only Run On Crypto Symbols", group=grpGlobal, tooltip="Skip everything (no slot scan, no boxes) when the chart symbol's type is not one of: crypto.")
+boxesPerSide = input.int(200, "Boxes Above / Below Anchor", minval=0, maxval=249, group=grpGlobal, tooltip="Number of boxes drawn on each side of the anchor box. Total boxes = 2 x this + 1 (max 499).")
+borderWidth  = input.int(1, "Border Width", minval=1, maxval=4, group=grpGlobal)
+matchMode    = input.string("Ticker Only", "Ticker Matching", options=["Exchange + Ticker", "Ticker Only"], group=grpGlobal, tooltip="Exchange + Ticker: the slot's symbol must match the chart exactly (e.g. NASDAQ:AAPL).\nTicker Only: ignore the exchange, so NASDAQ:AAPL also matches BATS:AAPL.")
+
+tipSym    = "Ticker this slot applies to. Leave empty to disable the slot."
+tipAnchor = "Anchor Time = left edge of the grid. Anchor Price = top of the anchor box."
+tipSize   = "Height = top-to-bottom size of every box.\nInterval = distance between consecutive box tops. Set equal to Height for seamlessly stacked boxes, larger to add gaps."
+defTime   = timestamp("01 Jan 2018 00:00 +0000")
+defFill   = color.new(color.blue, 85)
+defBorder = color.blue
+
+var GridSlot s1 = GridSlot.new(
+  input.bool(true, "", inline="s1a", group="Ticker 1"),
+  input.symbol("", "Ticker", inline="s1a", group="Ticker 1", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s1b", group="Ticker 1"),
+  input.price(0.0, "Anchor Price", inline="s1c", group="Ticker 1", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s1d", group="Ticker 1"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s1d", group="Ticker 1", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s1e", group="Ticker 1"),
+  input.color(defBorder, "Border", inline="s1e", group="Ticker 1"))
+
+var GridSlot s2 = GridSlot.new(
+  input.bool(true, "", inline="s2a", group="Ticker 2"),
+  input.symbol("", "Ticker", inline="s2a", group="Ticker 2", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s2b", group="Ticker 2"),
+  input.price(0.0, "Anchor Price", inline="s2c", group="Ticker 2", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s2d", group="Ticker 2"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s2d", group="Ticker 2", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s2e", group="Ticker 2"),
+  input.color(defBorder, "Border", inline="s2e", group="Ticker 2"))
+
+var GridSlot s3 = GridSlot.new(
+  input.bool(true, "", inline="s3a", group="Ticker 3"),
+  input.symbol("", "Ticker", inline="s3a", group="Ticker 3", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s3b", group="Ticker 3"),
+  input.price(0.0, "Anchor Price", inline="s3c", group="Ticker 3", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s3d", group="Ticker 3"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s3d", group="Ticker 3", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s3e", group="Ticker 3"),
+  input.color(defBorder, "Border", inline="s3e", group="Ticker 3"))
+
+var GridSlot s4 = GridSlot.new(
+  input.bool(true, "", inline="s4a", group="Ticker 4"),
+  input.symbol("", "Ticker", inline="s4a", group="Ticker 4", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s4b", group="Ticker 4"),
+  input.price(0.0, "Anchor Price", inline="s4c", group="Ticker 4", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s4d", group="Ticker 4"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s4d", group="Ticker 4", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s4e", group="Ticker 4"),
+  input.color(defBorder, "Border", inline="s4e", group="Ticker 4"))
+
+var GridSlot s5 = GridSlot.new(
+  input.bool(true, "", inline="s5a", group="Ticker 5"),
+  input.symbol("", "Ticker", inline="s5a", group="Ticker 5", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s5b", group="Ticker 5"),
+  input.price(0.0, "Anchor Price", inline="s5c", group="Ticker 5", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s5d", group="Ticker 5"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s5d", group="Ticker 5", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s5e", group="Ticker 5"),
+  input.color(defBorder, "Border", inline="s5e", group="Ticker 5"))
+
+var GridSlot s6 = GridSlot.new(
+  input.bool(true, "", inline="s6a", group="Ticker 6"),
+  input.symbol("", "Ticker", inline="s6a", group="Ticker 6", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s6b", group="Ticker 6"),
+  input.price(0.0, "Anchor Price", inline="s6c", group="Ticker 6", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s6d", group="Ticker 6"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s6d", group="Ticker 6", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s6e", group="Ticker 6"),
+  input.color(defBorder, "Border", inline="s6e", group="Ticker 6"))
+
+var GridSlot s7 = GridSlot.new(
+  input.bool(true, "", inline="s7a", group="Ticker 7"),
+  input.symbol("", "Ticker", inline="s7a", group="Ticker 7", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s7b", group="Ticker 7"),
+  input.price(0.0, "Anchor Price", inline="s7c", group="Ticker 7", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s7d", group="Ticker 7"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s7d", group="Ticker 7", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s7e", group="Ticker 7"),
+  input.color(defBorder, "Border", inline="s7e", group="Ticker 7"))
+
+var GridSlot s8 = GridSlot.new(
+  input.bool(true, "", inline="s8a", group="Ticker 8"),
+  input.symbol("", "Ticker", inline="s8a", group="Ticker 8", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s8b", group="Ticker 8"),
+  input.price(0.0, "Anchor Price", inline="s8c", group="Ticker 8", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s8d", group="Ticker 8"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s8d", group="Ticker 8", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s8e", group="Ticker 8"),
+  input.color(defBorder, "Border", inline="s8e", group="Ticker 8"))
+
+var GridSlot s9 = GridSlot.new(
+  input.bool(true, "", inline="s9a", group="Ticker 9"),
+  input.symbol("", "Ticker", inline="s9a", group="Ticker 9", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s9b", group="Ticker 9"),
+  input.price(0.0, "Anchor Price", inline="s9c", group="Ticker 9", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s9d", group="Ticker 9"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s9d", group="Ticker 9", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s9e", group="Ticker 9"),
+  input.color(defBorder, "Border", inline="s9e", group="Ticker 9"))
+
+var GridSlot s10 = GridSlot.new(
+  input.bool(true, "", inline="s10a", group="Ticker 10"),
+  input.symbol("", "Ticker", inline="s10a", group="Ticker 10", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s10b", group="Ticker 10"),
+  input.price(0.0, "Anchor Price", inline="s10c", group="Ticker 10", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s10d", group="Ticker 10"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s10d", group="Ticker 10", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s10e", group="Ticker 10"),
+  input.color(defBorder, "Border", inline="s10e", group="Ticker 10"))
+
+var GridSlot s11 = GridSlot.new(
+  input.bool(true, "", inline="s11a", group="Ticker 11"),
+  input.symbol("", "Ticker", inline="s11a", group="Ticker 11", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s11b", group="Ticker 11"),
+  input.price(0.0, "Anchor Price", inline="s11c", group="Ticker 11", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s11d", group="Ticker 11"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s11d", group="Ticker 11", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s11e", group="Ticker 11"),
+  input.color(defBorder, "Border", inline="s11e", group="Ticker 11"))
+
+var GridSlot s12 = GridSlot.new(
+  input.bool(true, "", inline="s12a", group="Ticker 12"),
+  input.symbol("", "Ticker", inline="s12a", group="Ticker 12", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s12b", group="Ticker 12"),
+  input.price(0.0, "Anchor Price", inline="s12c", group="Ticker 12", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s12d", group="Ticker 12"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s12d", group="Ticker 12", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s12e", group="Ticker 12"),
+  input.color(defBorder, "Border", inline="s12e", group="Ticker 12"))
+
+var GridSlot s13 = GridSlot.new(
+  input.bool(true, "", inline="s13a", group="Ticker 13"),
+  input.symbol("", "Ticker", inline="s13a", group="Ticker 13", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s13b", group="Ticker 13"),
+  input.price(0.0, "Anchor Price", inline="s13c", group="Ticker 13", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s13d", group="Ticker 13"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s13d", group="Ticker 13", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s13e", group="Ticker 13"),
+  input.color(defBorder, "Border", inline="s13e", group="Ticker 13"))
+
+var GridSlot s14 = GridSlot.new(
+  input.bool(true, "", inline="s14a", group="Ticker 14"),
+  input.symbol("", "Ticker", inline="s14a", group="Ticker 14", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s14b", group="Ticker 14"),
+  input.price(0.0, "Anchor Price", inline="s14c", group="Ticker 14", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s14d", group="Ticker 14"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s14d", group="Ticker 14", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s14e", group="Ticker 14"),
+  input.color(defBorder, "Border", inline="s14e", group="Ticker 14"))
+
+var GridSlot s15 = GridSlot.new(
+  input.bool(true, "", inline="s15a", group="Ticker 15"),
+  input.symbol("", "Ticker", inline="s15a", group="Ticker 15", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s15b", group="Ticker 15"),
+  input.price(0.0, "Anchor Price", inline="s15c", group="Ticker 15", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s15d", group="Ticker 15"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s15d", group="Ticker 15", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s15e", group="Ticker 15"),
+  input.color(defBorder, "Border", inline="s15e", group="Ticker 15"))
+
+var GridSlot s16 = GridSlot.new(
+  input.bool(true, "", inline="s16a", group="Ticker 16"),
+  input.symbol("", "Ticker", inline="s16a", group="Ticker 16", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s16b", group="Ticker 16"),
+  input.price(0.0, "Anchor Price", inline="s16c", group="Ticker 16", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s16d", group="Ticker 16"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s16d", group="Ticker 16", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s16e", group="Ticker 16"),
+  input.color(defBorder, "Border", inline="s16e", group="Ticker 16"))
+
+var GridSlot s17 = GridSlot.new(
+  input.bool(true, "", inline="s17a", group="Ticker 17"),
+  input.symbol("", "Ticker", inline="s17a", group="Ticker 17", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s17b", group="Ticker 17"),
+  input.price(0.0, "Anchor Price", inline="s17c", group="Ticker 17", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s17d", group="Ticker 17"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s17d", group="Ticker 17", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s17e", group="Ticker 17"),
+  input.color(defBorder, "Border", inline="s17e", group="Ticker 17"))
+
+var GridSlot s18 = GridSlot.new(
+  input.bool(true, "", inline="s18a", group="Ticker 18"),
+  input.symbol("", "Ticker", inline="s18a", group="Ticker 18", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s18b", group="Ticker 18"),
+  input.price(0.0, "Anchor Price", inline="s18c", group="Ticker 18", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s18d", group="Ticker 18"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s18d", group="Ticker 18", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s18e", group="Ticker 18"),
+  input.color(defBorder, "Border", inline="s18e", group="Ticker 18"))
+
+var GridSlot s19 = GridSlot.new(
+  input.bool(true, "", inline="s19a", group="Ticker 19"),
+  input.symbol("", "Ticker", inline="s19a", group="Ticker 19", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s19b", group="Ticker 19"),
+  input.price(0.0, "Anchor Price", inline="s19c", group="Ticker 19", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s19d", group="Ticker 19"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s19d", group="Ticker 19", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s19e", group="Ticker 19"),
+  input.color(defBorder, "Border", inline="s19e", group="Ticker 19"))
+
+var GridSlot s20 = GridSlot.new(
+  input.bool(true, "", inline="s20a", group="Ticker 20"),
+  input.symbol("", "Ticker", inline="s20a", group="Ticker 20", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s20b", group="Ticker 20"),
+  input.price(0.0, "Anchor Price", inline="s20c", group="Ticker 20", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s20d", group="Ticker 20"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s20d", group="Ticker 20", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s20e", group="Ticker 20"),
+  input.color(defBorder, "Border", inline="s20e", group="Ticker 20"))
+
+var GridSlot s21 = GridSlot.new(
+  input.bool(true, "", inline="s21a", group="Ticker 21"),
+  input.symbol("", "Ticker", inline="s21a", group="Ticker 21", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s21b", group="Ticker 21"),
+  input.price(0.0, "Anchor Price", inline="s21c", group="Ticker 21", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s21d", group="Ticker 21"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s21d", group="Ticker 21", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s21e", group="Ticker 21"),
+  input.color(defBorder, "Border", inline="s21e", group="Ticker 21"))
+
+var GridSlot s22 = GridSlot.new(
+  input.bool(true, "", inline="s22a", group="Ticker 22"),
+  input.symbol("", "Ticker", inline="s22a", group="Ticker 22", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s22b", group="Ticker 22"),
+  input.price(0.0, "Anchor Price", inline="s22c", group="Ticker 22", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s22d", group="Ticker 22"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s22d", group="Ticker 22", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s22e", group="Ticker 22"),
+  input.color(defBorder, "Border", inline="s22e", group="Ticker 22"))
+
+var GridSlot s23 = GridSlot.new(
+  input.bool(true, "", inline="s23a", group="Ticker 23"),
+  input.symbol("", "Ticker", inline="s23a", group="Ticker 23", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s23b", group="Ticker 23"),
+  input.price(0.0, "Anchor Price", inline="s23c", group="Ticker 23", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s23d", group="Ticker 23"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s23d", group="Ticker 23", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s23e", group="Ticker 23"),
+  input.color(defBorder, "Border", inline="s23e", group="Ticker 23"))
+
+var GridSlot s24 = GridSlot.new(
+  input.bool(true, "", inline="s24a", group="Ticker 24"),
+  input.symbol("", "Ticker", inline="s24a", group="Ticker 24", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s24b", group="Ticker 24"),
+  input.price(0.0, "Anchor Price", inline="s24c", group="Ticker 24", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s24d", group="Ticker 24"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s24d", group="Ticker 24", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s24e", group="Ticker 24"),
+  input.color(defBorder, "Border", inline="s24e", group="Ticker 24"))
+
+var GridSlot s25 = GridSlot.new(
+  input.bool(true, "", inline="s25a", group="Ticker 25"),
+  input.symbol("", "Ticker", inline="s25a", group="Ticker 25", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s25b", group="Ticker 25"),
+  input.price(0.0, "Anchor Price", inline="s25c", group="Ticker 25", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s25d", group="Ticker 25"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s25d", group="Ticker 25", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s25e", group="Ticker 25"),
+  input.color(defBorder, "Border", inline="s25e", group="Ticker 25"))
+
+var GridSlot s26 = GridSlot.new(
+  input.bool(true, "", inline="s26a", group="Ticker 26"),
+  input.symbol("", "Ticker", inline="s26a", group="Ticker 26", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s26b", group="Ticker 26"),
+  input.price(0.0, "Anchor Price", inline="s26c", group="Ticker 26", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s26d", group="Ticker 26"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s26d", group="Ticker 26", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s26e", group="Ticker 26"),
+  input.color(defBorder, "Border", inline="s26e", group="Ticker 26"))
+
+var GridSlot s27 = GridSlot.new(
+  input.bool(true, "", inline="s27a", group="Ticker 27"),
+  input.symbol("", "Ticker", inline="s27a", group="Ticker 27", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s27b", group="Ticker 27"),
+  input.price(0.0, "Anchor Price", inline="s27c", group="Ticker 27", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s27d", group="Ticker 27"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s27d", group="Ticker 27", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s27e", group="Ticker 27"),
+  input.color(defBorder, "Border", inline="s27e", group="Ticker 27"))
+
+var GridSlot s28 = GridSlot.new(
+  input.bool(true, "", inline="s28a", group="Ticker 28"),
+  input.symbol("", "Ticker", inline="s28a", group="Ticker 28", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s28b", group="Ticker 28"),
+  input.price(0.0, "Anchor Price", inline="s28c", group="Ticker 28", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s28d", group="Ticker 28"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s28d", group="Ticker 28", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s28e", group="Ticker 28"),
+  input.color(defBorder, "Border", inline="s28e", group="Ticker 28"))
+
+var GridSlot s29 = GridSlot.new(
+  input.bool(true, "", inline="s29a", group="Ticker 29"),
+  input.symbol("", "Ticker", inline="s29a", group="Ticker 29", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s29b", group="Ticker 29"),
+  input.price(0.0, "Anchor Price", inline="s29c", group="Ticker 29", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s29d", group="Ticker 29"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s29d", group="Ticker 29", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s29e", group="Ticker 29"),
+  input.color(defBorder, "Border", inline="s29e", group="Ticker 29"))
+
+var GridSlot s30 = GridSlot.new(
+  input.bool(true, "", inline="s30a", group="Ticker 30"),
+  input.symbol("", "Ticker", inline="s30a", group="Ticker 30", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s30b", group="Ticker 30"),
+  input.price(0.0, "Anchor Price", inline="s30c", group="Ticker 30", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s30d", group="Ticker 30"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s30d", group="Ticker 30", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s30e", group="Ticker 30"),
+  input.color(defBorder, "Border", inline="s30e", group="Ticker 30"))
+
+var GridSlot s31 = GridSlot.new(
+  input.bool(true, "", inline="s31a", group="Ticker 31"),
+  input.symbol("", "Ticker", inline="s31a", group="Ticker 31", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s31b", group="Ticker 31"),
+  input.price(0.0, "Anchor Price", inline="s31c", group="Ticker 31", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s31d", group="Ticker 31"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s31d", group="Ticker 31", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s31e", group="Ticker 31"),
+  input.color(defBorder, "Border", inline="s31e", group="Ticker 31"))
+
+var GridSlot s32 = GridSlot.new(
+  input.bool(true, "", inline="s32a", group="Ticker 32"),
+  input.symbol("", "Ticker", inline="s32a", group="Ticker 32", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s32b", group="Ticker 32"),
+  input.price(0.0, "Anchor Price", inline="s32c", group="Ticker 32", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s32d", group="Ticker 32"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s32d", group="Ticker 32", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s32e", group="Ticker 32"),
+  input.color(defBorder, "Border", inline="s32e", group="Ticker 32"))
+
+var GridSlot s33 = GridSlot.new(
+  input.bool(true, "", inline="s33a", group="Ticker 33"),
+  input.symbol("", "Ticker", inline="s33a", group="Ticker 33", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s33b", group="Ticker 33"),
+  input.price(0.0, "Anchor Price", inline="s33c", group="Ticker 33", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s33d", group="Ticker 33"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s33d", group="Ticker 33", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s33e", group="Ticker 33"),
+  input.color(defBorder, "Border", inline="s33e", group="Ticker 33"))
+
+var GridSlot s34 = GridSlot.new(
+  input.bool(true, "", inline="s34a", group="Ticker 34"),
+  input.symbol("", "Ticker", inline="s34a", group="Ticker 34", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s34b", group="Ticker 34"),
+  input.price(0.0, "Anchor Price", inline="s34c", group="Ticker 34", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s34d", group="Ticker 34"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s34d", group="Ticker 34", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s34e", group="Ticker 34"),
+  input.color(defBorder, "Border", inline="s34e", group="Ticker 34"))
+
+var GridSlot s35 = GridSlot.new(
+  input.bool(true, "", inline="s35a", group="Ticker 35"),
+  input.symbol("", "Ticker", inline="s35a", group="Ticker 35", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s35b", group="Ticker 35"),
+  input.price(0.0, "Anchor Price", inline="s35c", group="Ticker 35", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s35d", group="Ticker 35"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s35d", group="Ticker 35", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s35e", group="Ticker 35"),
+  input.color(defBorder, "Border", inline="s35e", group="Ticker 35"))
+
+var GridSlot s36 = GridSlot.new(
+  input.bool(true, "", inline="s36a", group="Ticker 36"),
+  input.symbol("", "Ticker", inline="s36a", group="Ticker 36", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s36b", group="Ticker 36"),
+  input.price(0.0, "Anchor Price", inline="s36c", group="Ticker 36", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s36d", group="Ticker 36"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s36d", group="Ticker 36", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s36e", group="Ticker 36"),
+  input.color(defBorder, "Border", inline="s36e", group="Ticker 36"))
+
+var GridSlot s37 = GridSlot.new(
+  input.bool(true, "", inline="s37a", group="Ticker 37"),
+  input.symbol("", "Ticker", inline="s37a", group="Ticker 37", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s37b", group="Ticker 37"),
+  input.price(0.0, "Anchor Price", inline="s37c", group="Ticker 37", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s37d", group="Ticker 37"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s37d", group="Ticker 37", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s37e", group="Ticker 37"),
+  input.color(defBorder, "Border", inline="s37e", group="Ticker 37"))
+
+var GridSlot s38 = GridSlot.new(
+  input.bool(true, "", inline="s38a", group="Ticker 38"),
+  input.symbol("", "Ticker", inline="s38a", group="Ticker 38", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s38b", group="Ticker 38"),
+  input.price(0.0, "Anchor Price", inline="s38c", group="Ticker 38", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s38d", group="Ticker 38"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s38d", group="Ticker 38", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s38e", group="Ticker 38"),
+  input.color(defBorder, "Border", inline="s38e", group="Ticker 38"))
+
+var GridSlot s39 = GridSlot.new(
+  input.bool(true, "", inline="s39a", group="Ticker 39"),
+  input.symbol("", "Ticker", inline="s39a", group="Ticker 39", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s39b", group="Ticker 39"),
+  input.price(0.0, "Anchor Price", inline="s39c", group="Ticker 39", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s39d", group="Ticker 39"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s39d", group="Ticker 39", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s39e", group="Ticker 39"),
+  input.color(defBorder, "Border", inline="s39e", group="Ticker 39"))
+
+var GridSlot s40 = GridSlot.new(
+  input.bool(true, "", inline="s40a", group="Ticker 40"),
+  input.symbol("", "Ticker", inline="s40a", group="Ticker 40", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s40b", group="Ticker 40"),
+  input.price(0.0, "Anchor Price", inline="s40c", group="Ticker 40", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s40d", group="Ticker 40"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s40d", group="Ticker 40", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s40e", group="Ticker 40"),
+  input.color(defBorder, "Border", inline="s40e", group="Ticker 40"))
+
+var GridSlot s41 = GridSlot.new(
+  input.bool(true, "", inline="s41a", group="Ticker 41"),
+  input.symbol("", "Ticker", inline="s41a", group="Ticker 41", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s41b", group="Ticker 41"),
+  input.price(0.0, "Anchor Price", inline="s41c", group="Ticker 41", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s41d", group="Ticker 41"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s41d", group="Ticker 41", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s41e", group="Ticker 41"),
+  input.color(defBorder, "Border", inline="s41e", group="Ticker 41"))
+
+var GridSlot s42 = GridSlot.new(
+  input.bool(true, "", inline="s42a", group="Ticker 42"),
+  input.symbol("", "Ticker", inline="s42a", group="Ticker 42", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s42b", group="Ticker 42"),
+  input.price(0.0, "Anchor Price", inline="s42c", group="Ticker 42", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s42d", group="Ticker 42"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s42d", group="Ticker 42", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s42e", group="Ticker 42"),
+  input.color(defBorder, "Border", inline="s42e", group="Ticker 42"))
+
+var GridSlot s43 = GridSlot.new(
+  input.bool(true, "", inline="s43a", group="Ticker 43"),
+  input.symbol("", "Ticker", inline="s43a", group="Ticker 43", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s43b", group="Ticker 43"),
+  input.price(0.0, "Anchor Price", inline="s43c", group="Ticker 43", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s43d", group="Ticker 43"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s43d", group="Ticker 43", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s43e", group="Ticker 43"),
+  input.color(defBorder, "Border", inline="s43e", group="Ticker 43"))
+
+var GridSlot s44 = GridSlot.new(
+  input.bool(true, "", inline="s44a", group="Ticker 44"),
+  input.symbol("", "Ticker", inline="s44a", group="Ticker 44", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s44b", group="Ticker 44"),
+  input.price(0.0, "Anchor Price", inline="s44c", group="Ticker 44", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s44d", group="Ticker 44"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s44d", group="Ticker 44", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s44e", group="Ticker 44"),
+  input.color(defBorder, "Border", inline="s44e", group="Ticker 44"))
+
+var GridSlot s45 = GridSlot.new(
+  input.bool(true, "", inline="s45a", group="Ticker 45"),
+  input.symbol("", "Ticker", inline="s45a", group="Ticker 45", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s45b", group="Ticker 45"),
+  input.price(0.0, "Anchor Price", inline="s45c", group="Ticker 45", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s45d", group="Ticker 45"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s45d", group="Ticker 45", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s45e", group="Ticker 45"),
+  input.color(defBorder, "Border", inline="s45e", group="Ticker 45"))
+
+var GridSlot s46 = GridSlot.new(
+  input.bool(true, "", inline="s46a", group="Ticker 46"),
+  input.symbol("", "Ticker", inline="s46a", group="Ticker 46", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s46b", group="Ticker 46"),
+  input.price(0.0, "Anchor Price", inline="s46c", group="Ticker 46", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s46d", group="Ticker 46"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s46d", group="Ticker 46", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s46e", group="Ticker 46"),
+  input.color(defBorder, "Border", inline="s46e", group="Ticker 46"))
+
+var GridSlot s47 = GridSlot.new(
+  input.bool(true, "", inline="s47a", group="Ticker 47"),
+  input.symbol("", "Ticker", inline="s47a", group="Ticker 47", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s47b", group="Ticker 47"),
+  input.price(0.0, "Anchor Price", inline="s47c", group="Ticker 47", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s47d", group="Ticker 47"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s47d", group="Ticker 47", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s47e", group="Ticker 47"),
+  input.color(defBorder, "Border", inline="s47e", group="Ticker 47"))
+
+var GridSlot s48 = GridSlot.new(
+  input.bool(true, "", inline="s48a", group="Ticker 48"),
+  input.symbol("", "Ticker", inline="s48a", group="Ticker 48", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s48b", group="Ticker 48"),
+  input.price(0.0, "Anchor Price", inline="s48c", group="Ticker 48", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s48d", group="Ticker 48"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s48d", group="Ticker 48", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s48e", group="Ticker 48"),
+  input.color(defBorder, "Border", inline="s48e", group="Ticker 48"))
+
+var GridSlot s49 = GridSlot.new(
+  input.bool(true, "", inline="s49a", group="Ticker 49"),
+  input.symbol("", "Ticker", inline="s49a", group="Ticker 49", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s49b", group="Ticker 49"),
+  input.price(0.0, "Anchor Price", inline="s49c", group="Ticker 49", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s49d", group="Ticker 49"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s49d", group="Ticker 49", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s49e", group="Ticker 49"),
+  input.color(defBorder, "Border", inline="s49e", group="Ticker 49"))
+
+var GridSlot s50 = GridSlot.new(
+  input.bool(true, "", inline="s50a", group="Ticker 50"),
+  input.symbol("", "Ticker", inline="s50a", group="Ticker 50", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s50b", group="Ticker 50"),
+  input.price(0.0, "Anchor Price", inline="s50c", group="Ticker 50", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s50d", group="Ticker 50"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s50d", group="Ticker 50", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s50e", group="Ticker 50"),
+  input.color(defBorder, "Border", inline="s50e", group="Ticker 50"))
+
+var GridSlot s51 = GridSlot.new(
+  input.bool(true, "", inline="s51a", group="Ticker 51"),
+  input.symbol("", "Ticker", inline="s51a", group="Ticker 51", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s51b", group="Ticker 51"),
+  input.price(0.0, "Anchor Price", inline="s51c", group="Ticker 51", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s51d", group="Ticker 51"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s51d", group="Ticker 51", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s51e", group="Ticker 51"),
+  input.color(defBorder, "Border", inline="s51e", group="Ticker 51"))
+
+var GridSlot s52 = GridSlot.new(
+  input.bool(true, "", inline="s52a", group="Ticker 52"),
+  input.symbol("", "Ticker", inline="s52a", group="Ticker 52", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s52b", group="Ticker 52"),
+  input.price(0.0, "Anchor Price", inline="s52c", group="Ticker 52", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s52d", group="Ticker 52"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s52d", group="Ticker 52", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s52e", group="Ticker 52"),
+  input.color(defBorder, "Border", inline="s52e", group="Ticker 52"))
+
+var GridSlot s53 = GridSlot.new(
+  input.bool(true, "", inline="s53a", group="Ticker 53"),
+  input.symbol("", "Ticker", inline="s53a", group="Ticker 53", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s53b", group="Ticker 53"),
+  input.price(0.0, "Anchor Price", inline="s53c", group="Ticker 53", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s53d", group="Ticker 53"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s53d", group="Ticker 53", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s53e", group="Ticker 53"),
+  input.color(defBorder, "Border", inline="s53e", group="Ticker 53"))
+
+var GridSlot s54 = GridSlot.new(
+  input.bool(true, "", inline="s54a", group="Ticker 54"),
+  input.symbol("", "Ticker", inline="s54a", group="Ticker 54", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s54b", group="Ticker 54"),
+  input.price(0.0, "Anchor Price", inline="s54c", group="Ticker 54", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s54d", group="Ticker 54"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s54d", group="Ticker 54", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s54e", group="Ticker 54"),
+  input.color(defBorder, "Border", inline="s54e", group="Ticker 54"))
+
+var GridSlot s55 = GridSlot.new(
+  input.bool(true, "", inline="s55a", group="Ticker 55"),
+  input.symbol("", "Ticker", inline="s55a", group="Ticker 55", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s55b", group="Ticker 55"),
+  input.price(0.0, "Anchor Price", inline="s55c", group="Ticker 55", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s55d", group="Ticker 55"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s55d", group="Ticker 55", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s55e", group="Ticker 55"),
+  input.color(defBorder, "Border", inline="s55e", group="Ticker 55"))
+
+var GridSlot s56 = GridSlot.new(
+  input.bool(true, "", inline="s56a", group="Ticker 56"),
+  input.symbol("", "Ticker", inline="s56a", group="Ticker 56", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s56b", group="Ticker 56"),
+  input.price(0.0, "Anchor Price", inline="s56c", group="Ticker 56", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s56d", group="Ticker 56"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s56d", group="Ticker 56", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s56e", group="Ticker 56"),
+  input.color(defBorder, "Border", inline="s56e", group="Ticker 56"))
+
+var GridSlot s57 = GridSlot.new(
+  input.bool(true, "", inline="s57a", group="Ticker 57"),
+  input.symbol("", "Ticker", inline="s57a", group="Ticker 57", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s57b", group="Ticker 57"),
+  input.price(0.0, "Anchor Price", inline="s57c", group="Ticker 57", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s57d", group="Ticker 57"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s57d", group="Ticker 57", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s57e", group="Ticker 57"),
+  input.color(defBorder, "Border", inline="s57e", group="Ticker 57"))
+
+var GridSlot s58 = GridSlot.new(
+  input.bool(true, "", inline="s58a", group="Ticker 58"),
+  input.symbol("", "Ticker", inline="s58a", group="Ticker 58", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s58b", group="Ticker 58"),
+  input.price(0.0, "Anchor Price", inline="s58c", group="Ticker 58", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s58d", group="Ticker 58"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s58d", group="Ticker 58", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s58e", group="Ticker 58"),
+  input.color(defBorder, "Border", inline="s58e", group="Ticker 58"))
+
+var GridSlot s59 = GridSlot.new(
+  input.bool(true, "", inline="s59a", group="Ticker 59"),
+  input.symbol("", "Ticker", inline="s59a", group="Ticker 59", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s59b", group="Ticker 59"),
+  input.price(0.0, "Anchor Price", inline="s59c", group="Ticker 59", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s59d", group="Ticker 59"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s59d", group="Ticker 59", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s59e", group="Ticker 59"),
+  input.color(defBorder, "Border", inline="s59e", group="Ticker 59"))
+
+var GridSlot s60 = GridSlot.new(
+  input.bool(true, "", inline="s60a", group="Ticker 60"),
+  input.symbol("", "Ticker", inline="s60a", group="Ticker 60", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s60b", group="Ticker 60"),
+  input.price(0.0, "Anchor Price", inline="s60c", group="Ticker 60", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s60d", group="Ticker 60"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s60d", group="Ticker 60", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s60e", group="Ticker 60"),
+  input.color(defBorder, "Border", inline="s60e", group="Ticker 60"))
+
+var GridSlot s61 = GridSlot.new(
+  input.bool(true, "", inline="s61a", group="Ticker 61"),
+  input.symbol("", "Ticker", inline="s61a", group="Ticker 61", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s61b", group="Ticker 61"),
+  input.price(0.0, "Anchor Price", inline="s61c", group="Ticker 61", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s61d", group="Ticker 61"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s61d", group="Ticker 61", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s61e", group="Ticker 61"),
+  input.color(defBorder, "Border", inline="s61e", group="Ticker 61"))
+
+var GridSlot s62 = GridSlot.new(
+  input.bool(true, "", inline="s62a", group="Ticker 62"),
+  input.symbol("", "Ticker", inline="s62a", group="Ticker 62", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s62b", group="Ticker 62"),
+  input.price(0.0, "Anchor Price", inline="s62c", group="Ticker 62", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s62d", group="Ticker 62"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s62d", group="Ticker 62", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s62e", group="Ticker 62"),
+  input.color(defBorder, "Border", inline="s62e", group="Ticker 62"))
+
+var GridSlot s63 = GridSlot.new(
+  input.bool(true, "", inline="s63a", group="Ticker 63"),
+  input.symbol("", "Ticker", inline="s63a", group="Ticker 63", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s63b", group="Ticker 63"),
+  input.price(0.0, "Anchor Price", inline="s63c", group="Ticker 63", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s63d", group="Ticker 63"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s63d", group="Ticker 63", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s63e", group="Ticker 63"),
+  input.color(defBorder, "Border", inline="s63e", group="Ticker 63"))
+
+var GridSlot s64 = GridSlot.new(
+  input.bool(true, "", inline="s64a", group="Ticker 64"),
+  input.symbol("", "Ticker", inline="s64a", group="Ticker 64", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s64b", group="Ticker 64"),
+  input.price(0.0, "Anchor Price", inline="s64c", group="Ticker 64", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s64d", group="Ticker 64"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s64d", group="Ticker 64", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s64e", group="Ticker 64"),
+  input.color(defBorder, "Border", inline="s64e", group="Ticker 64"))
+
+var GridSlot s65 = GridSlot.new(
+  input.bool(true, "", inline="s65a", group="Ticker 65"),
+  input.symbol("", "Ticker", inline="s65a", group="Ticker 65", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s65b", group="Ticker 65"),
+  input.price(0.0, "Anchor Price", inline="s65c", group="Ticker 65", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s65d", group="Ticker 65"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s65d", group="Ticker 65", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s65e", group="Ticker 65"),
+  input.color(defBorder, "Border", inline="s65e", group="Ticker 65"))
+
+var GridSlot s66 = GridSlot.new(
+  input.bool(true, "", inline="s66a", group="Ticker 66"),
+  input.symbol("", "Ticker", inline="s66a", group="Ticker 66", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s66b", group="Ticker 66"),
+  input.price(0.0, "Anchor Price", inline="s66c", group="Ticker 66", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s66d", group="Ticker 66"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s66d", group="Ticker 66", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s66e", group="Ticker 66"),
+  input.color(defBorder, "Border", inline="s66e", group="Ticker 66"))
+
+var GridSlot s67 = GridSlot.new(
+  input.bool(true, "", inline="s67a", group="Ticker 67"),
+  input.symbol("", "Ticker", inline="s67a", group="Ticker 67", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s67b", group="Ticker 67"),
+  input.price(0.0, "Anchor Price", inline="s67c", group="Ticker 67", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s67d", group="Ticker 67"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s67d", group="Ticker 67", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s67e", group="Ticker 67"),
+  input.color(defBorder, "Border", inline="s67e", group="Ticker 67"))
+
+var GridSlot s68 = GridSlot.new(
+  input.bool(true, "", inline="s68a", group="Ticker 68"),
+  input.symbol("", "Ticker", inline="s68a", group="Ticker 68", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s68b", group="Ticker 68"),
+  input.price(0.0, "Anchor Price", inline="s68c", group="Ticker 68", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s68d", group="Ticker 68"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s68d", group="Ticker 68", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s68e", group="Ticker 68"),
+  input.color(defBorder, "Border", inline="s68e", group="Ticker 68"))
+
+var GridSlot s69 = GridSlot.new(
+  input.bool(true, "", inline="s69a", group="Ticker 69"),
+  input.symbol("", "Ticker", inline="s69a", group="Ticker 69", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s69b", group="Ticker 69"),
+  input.price(0.0, "Anchor Price", inline="s69c", group="Ticker 69", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s69d", group="Ticker 69"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s69d", group="Ticker 69", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s69e", group="Ticker 69"),
+  input.color(defBorder, "Border", inline="s69e", group="Ticker 69"))
+
+var GridSlot s70 = GridSlot.new(
+  input.bool(true, "", inline="s70a", group="Ticker 70"),
+  input.symbol("", "Ticker", inline="s70a", group="Ticker 70", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s70b", group="Ticker 70"),
+  input.price(0.0, "Anchor Price", inline="s70c", group="Ticker 70", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s70d", group="Ticker 70"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s70d", group="Ticker 70", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s70e", group="Ticker 70"),
+  input.color(defBorder, "Border", inline="s70e", group="Ticker 70"))
+
+var GridSlot s71 = GridSlot.new(
+  input.bool(true, "", inline="s71a", group="Ticker 71"),
+  input.symbol("", "Ticker", inline="s71a", group="Ticker 71", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s71b", group="Ticker 71"),
+  input.price(0.0, "Anchor Price", inline="s71c", group="Ticker 71", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s71d", group="Ticker 71"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s71d", group="Ticker 71", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s71e", group="Ticker 71"),
+  input.color(defBorder, "Border", inline="s71e", group="Ticker 71"))
+
+var GridSlot s72 = GridSlot.new(
+  input.bool(true, "", inline="s72a", group="Ticker 72"),
+  input.symbol("", "Ticker", inline="s72a", group="Ticker 72", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s72b", group="Ticker 72"),
+  input.price(0.0, "Anchor Price", inline="s72c", group="Ticker 72", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s72d", group="Ticker 72"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s72d", group="Ticker 72", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s72e", group="Ticker 72"),
+  input.color(defBorder, "Border", inline="s72e", group="Ticker 72"))
+
+var GridSlot s73 = GridSlot.new(
+  input.bool(true, "", inline="s73a", group="Ticker 73"),
+  input.symbol("", "Ticker", inline="s73a", group="Ticker 73", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s73b", group="Ticker 73"),
+  input.price(0.0, "Anchor Price", inline="s73c", group="Ticker 73", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s73d", group="Ticker 73"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s73d", group="Ticker 73", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s73e", group="Ticker 73"),
+  input.color(defBorder, "Border", inline="s73e", group="Ticker 73"))
+
+var GridSlot s74 = GridSlot.new(
+  input.bool(true, "", inline="s74a", group="Ticker 74"),
+  input.symbol("", "Ticker", inline="s74a", group="Ticker 74", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s74b", group="Ticker 74"),
+  input.price(0.0, "Anchor Price", inline="s74c", group="Ticker 74", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s74d", group="Ticker 74"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s74d", group="Ticker 74", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s74e", group="Ticker 74"),
+  input.color(defBorder, "Border", inline="s74e", group="Ticker 74"))
+
+var GridSlot s75 = GridSlot.new(
+  input.bool(true, "", inline="s75a", group="Ticker 75"),
+  input.symbol("", "Ticker", inline="s75a", group="Ticker 75", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s75b", group="Ticker 75"),
+  input.price(0.0, "Anchor Price", inline="s75c", group="Ticker 75", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s75d", group="Ticker 75"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s75d", group="Ticker 75", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s75e", group="Ticker 75"),
+  input.color(defBorder, "Border", inline="s75e", group="Ticker 75"))
+
+var GridSlot s76 = GridSlot.new(
+  input.bool(true, "", inline="s76a", group="Ticker 76"),
+  input.symbol("", "Ticker", inline="s76a", group="Ticker 76", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s76b", group="Ticker 76"),
+  input.price(0.0, "Anchor Price", inline="s76c", group="Ticker 76", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s76d", group="Ticker 76"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s76d", group="Ticker 76", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s76e", group="Ticker 76"),
+  input.color(defBorder, "Border", inline="s76e", group="Ticker 76"))
+
+var GridSlot s77 = GridSlot.new(
+  input.bool(true, "", inline="s77a", group="Ticker 77"),
+  input.symbol("", "Ticker", inline="s77a", group="Ticker 77", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s77b", group="Ticker 77"),
+  input.price(0.0, "Anchor Price", inline="s77c", group="Ticker 77", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s77d", group="Ticker 77"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s77d", group="Ticker 77", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s77e", group="Ticker 77"),
+  input.color(defBorder, "Border", inline="s77e", group="Ticker 77"))
+
+var GridSlot s78 = GridSlot.new(
+  input.bool(true, "", inline="s78a", group="Ticker 78"),
+  input.symbol("", "Ticker", inline="s78a", group="Ticker 78", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s78b", group="Ticker 78"),
+  input.price(0.0, "Anchor Price", inline="s78c", group="Ticker 78", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s78d", group="Ticker 78"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s78d", group="Ticker 78", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s78e", group="Ticker 78"),
+  input.color(defBorder, "Border", inline="s78e", group="Ticker 78"))
+
+var GridSlot s79 = GridSlot.new(
+  input.bool(true, "", inline="s79a", group="Ticker 79"),
+  input.symbol("", "Ticker", inline="s79a", group="Ticker 79", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s79b", group="Ticker 79"),
+  input.price(0.0, "Anchor Price", inline="s79c", group="Ticker 79", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s79d", group="Ticker 79"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s79d", group="Ticker 79", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s79e", group="Ticker 79"),
+  input.color(defBorder, "Border", inline="s79e", group="Ticker 79"))
+
+var GridSlot s80 = GridSlot.new(
+  input.bool(true, "", inline="s80a", group="Ticker 80"),
+  input.symbol("", "Ticker", inline="s80a", group="Ticker 80", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s80b", group="Ticker 80"),
+  input.price(0.0, "Anchor Price", inline="s80c", group="Ticker 80", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s80d", group="Ticker 80"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s80d", group="Ticker 80", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s80e", group="Ticker 80"),
+  input.color(defBorder, "Border", inline="s80e", group="Ticker 80"))
+
+var GridSlot s81 = GridSlot.new(
+  input.bool(true, "", inline="s81a", group="Ticker 81"),
+  input.symbol("", "Ticker", inline="s81a", group="Ticker 81", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s81b", group="Ticker 81"),
+  input.price(0.0, "Anchor Price", inline="s81c", group="Ticker 81", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s81d", group="Ticker 81"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s81d", group="Ticker 81", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s81e", group="Ticker 81"),
+  input.color(defBorder, "Border", inline="s81e", group="Ticker 81"))
+
+var GridSlot s82 = GridSlot.new(
+  input.bool(true, "", inline="s82a", group="Ticker 82"),
+  input.symbol("", "Ticker", inline="s82a", group="Ticker 82", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s82b", group="Ticker 82"),
+  input.price(0.0, "Anchor Price", inline="s82c", group="Ticker 82", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s82d", group="Ticker 82"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s82d", group="Ticker 82", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s82e", group="Ticker 82"),
+  input.color(defBorder, "Border", inline="s82e", group="Ticker 82"))
+
+var GridSlot s83 = GridSlot.new(
+  input.bool(true, "", inline="s83a", group="Ticker 83"),
+  input.symbol("", "Ticker", inline="s83a", group="Ticker 83", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s83b", group="Ticker 83"),
+  input.price(0.0, "Anchor Price", inline="s83c", group="Ticker 83", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s83d", group="Ticker 83"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s83d", group="Ticker 83", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s83e", group="Ticker 83"),
+  input.color(defBorder, "Border", inline="s83e", group="Ticker 83"))
+
+var GridSlot s84 = GridSlot.new(
+  input.bool(true, "", inline="s84a", group="Ticker 84"),
+  input.symbol("", "Ticker", inline="s84a", group="Ticker 84", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s84b", group="Ticker 84"),
+  input.price(0.0, "Anchor Price", inline="s84c", group="Ticker 84", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s84d", group="Ticker 84"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s84d", group="Ticker 84", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s84e", group="Ticker 84"),
+  input.color(defBorder, "Border", inline="s84e", group="Ticker 84"))
+
+var GridSlot s85 = GridSlot.new(
+  input.bool(true, "", inline="s85a", group="Ticker 85"),
+  input.symbol("", "Ticker", inline="s85a", group="Ticker 85", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s85b", group="Ticker 85"),
+  input.price(0.0, "Anchor Price", inline="s85c", group="Ticker 85", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s85d", group="Ticker 85"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s85d", group="Ticker 85", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s85e", group="Ticker 85"),
+  input.color(defBorder, "Border", inline="s85e", group="Ticker 85"))
+
+var GridSlot s86 = GridSlot.new(
+  input.bool(true, "", inline="s86a", group="Ticker 86"),
+  input.symbol("", "Ticker", inline="s86a", group="Ticker 86", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s86b", group="Ticker 86"),
+  input.price(0.0, "Anchor Price", inline="s86c", group="Ticker 86", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s86d", group="Ticker 86"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s86d", group="Ticker 86", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s86e", group="Ticker 86"),
+  input.color(defBorder, "Border", inline="s86e", group="Ticker 86"))
+
+var GridSlot s87 = GridSlot.new(
+  input.bool(true, "", inline="s87a", group="Ticker 87"),
+  input.symbol("", "Ticker", inline="s87a", group="Ticker 87", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s87b", group="Ticker 87"),
+  input.price(0.0, "Anchor Price", inline="s87c", group="Ticker 87", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s87d", group="Ticker 87"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s87d", group="Ticker 87", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s87e", group="Ticker 87"),
+  input.color(defBorder, "Border", inline="s87e", group="Ticker 87"))
+
+var GridSlot s88 = GridSlot.new(
+  input.bool(true, "", inline="s88a", group="Ticker 88"),
+  input.symbol("", "Ticker", inline="s88a", group="Ticker 88", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s88b", group="Ticker 88"),
+  input.price(0.0, "Anchor Price", inline="s88c", group="Ticker 88", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s88d", group="Ticker 88"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s88d", group="Ticker 88", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s88e", group="Ticker 88"),
+  input.color(defBorder, "Border", inline="s88e", group="Ticker 88"))
+
+var GridSlot s89 = GridSlot.new(
+  input.bool(true, "", inline="s89a", group="Ticker 89"),
+  input.symbol("", "Ticker", inline="s89a", group="Ticker 89", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s89b", group="Ticker 89"),
+  input.price(0.0, "Anchor Price", inline="s89c", group="Ticker 89", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s89d", group="Ticker 89"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s89d", group="Ticker 89", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s89e", group="Ticker 89"),
+  input.color(defBorder, "Border", inline="s89e", group="Ticker 89"))
+
+var GridSlot s90 = GridSlot.new(
+  input.bool(true, "", inline="s90a", group="Ticker 90"),
+  input.symbol("", "Ticker", inline="s90a", group="Ticker 90", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s90b", group="Ticker 90"),
+  input.price(0.0, "Anchor Price", inline="s90c", group="Ticker 90", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s90d", group="Ticker 90"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s90d", group="Ticker 90", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s90e", group="Ticker 90"),
+  input.color(defBorder, "Border", inline="s90e", group="Ticker 90"))
+
+var GridSlot s91 = GridSlot.new(
+  input.bool(true, "", inline="s91a", group="Ticker 91"),
+  input.symbol("", "Ticker", inline="s91a", group="Ticker 91", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s91b", group="Ticker 91"),
+  input.price(0.0, "Anchor Price", inline="s91c", group="Ticker 91", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s91d", group="Ticker 91"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s91d", group="Ticker 91", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s91e", group="Ticker 91"),
+  input.color(defBorder, "Border", inline="s91e", group="Ticker 91"))
+
+var GridSlot s92 = GridSlot.new(
+  input.bool(true, "", inline="s92a", group="Ticker 92"),
+  input.symbol("", "Ticker", inline="s92a", group="Ticker 92", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s92b", group="Ticker 92"),
+  input.price(0.0, "Anchor Price", inline="s92c", group="Ticker 92", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s92d", group="Ticker 92"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s92d", group="Ticker 92", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s92e", group="Ticker 92"),
+  input.color(defBorder, "Border", inline="s92e", group="Ticker 92"))
+
+var GridSlot s93 = GridSlot.new(
+  input.bool(true, "", inline="s93a", group="Ticker 93"),
+  input.symbol("", "Ticker", inline="s93a", group="Ticker 93", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s93b", group="Ticker 93"),
+  input.price(0.0, "Anchor Price", inline="s93c", group="Ticker 93", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s93d", group="Ticker 93"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s93d", group="Ticker 93", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s93e", group="Ticker 93"),
+  input.color(defBorder, "Border", inline="s93e", group="Ticker 93"))
+
+var GridSlot s94 = GridSlot.new(
+  input.bool(true, "", inline="s94a", group="Ticker 94"),
+  input.symbol("", "Ticker", inline="s94a", group="Ticker 94", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s94b", group="Ticker 94"),
+  input.price(0.0, "Anchor Price", inline="s94c", group="Ticker 94", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s94d", group="Ticker 94"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s94d", group="Ticker 94", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s94e", group="Ticker 94"),
+  input.color(defBorder, "Border", inline="s94e", group="Ticker 94"))
+
+var GridSlot s95 = GridSlot.new(
+  input.bool(true, "", inline="s95a", group="Ticker 95"),
+  input.symbol("", "Ticker", inline="s95a", group="Ticker 95", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s95b", group="Ticker 95"),
+  input.price(0.0, "Anchor Price", inline="s95c", group="Ticker 95", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s95d", group="Ticker 95"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s95d", group="Ticker 95", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s95e", group="Ticker 95"),
+  input.color(defBorder, "Border", inline="s95e", group="Ticker 95"))
+
+var GridSlot s96 = GridSlot.new(
+  input.bool(true, "", inline="s96a", group="Ticker 96"),
+  input.symbol("", "Ticker", inline="s96a", group="Ticker 96", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s96b", group="Ticker 96"),
+  input.price(0.0, "Anchor Price", inline="s96c", group="Ticker 96", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s96d", group="Ticker 96"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s96d", group="Ticker 96", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s96e", group="Ticker 96"),
+  input.color(defBorder, "Border", inline="s96e", group="Ticker 96"))
+
+var GridSlot s97 = GridSlot.new(
+  input.bool(true, "", inline="s97a", group="Ticker 97"),
+  input.symbol("", "Ticker", inline="s97a", group="Ticker 97", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s97b", group="Ticker 97"),
+  input.price(0.0, "Anchor Price", inline="s97c", group="Ticker 97", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s97d", group="Ticker 97"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s97d", group="Ticker 97", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s97e", group="Ticker 97"),
+  input.color(defBorder, "Border", inline="s97e", group="Ticker 97"))
+
+var GridSlot s98 = GridSlot.new(
+  input.bool(true, "", inline="s98a", group="Ticker 98"),
+  input.symbol("", "Ticker", inline="s98a", group="Ticker 98", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s98b", group="Ticker 98"),
+  input.price(0.0, "Anchor Price", inline="s98c", group="Ticker 98", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s98d", group="Ticker 98"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s98d", group="Ticker 98", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s98e", group="Ticker 98"),
+  input.color(defBorder, "Border", inline="s98e", group="Ticker 98"))
+
+var GridSlot s99 = GridSlot.new(
+  input.bool(true, "", inline="s99a", group="Ticker 99"),
+  input.symbol("", "Ticker", inline="s99a", group="Ticker 99", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s99b", group="Ticker 99"),
+  input.price(0.0, "Anchor Price", inline="s99c", group="Ticker 99", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s99d", group="Ticker 99"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s99d", group="Ticker 99", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s99e", group="Ticker 99"),
+  input.color(defBorder, "Border", inline="s99e", group="Ticker 99"))
+
+var GridSlot s100 = GridSlot.new(
+  input.bool(true, "", inline="s100a", group="Ticker 100"),
+  input.symbol("", "Ticker", inline="s100a", group="Ticker 100", tooltip=tipSym),
+  input.time(defTime, "Anchor Time", inline="s100b", group="Ticker 100"),
+  input.price(0.0, "Anchor Price", inline="s100c", group="Ticker 100", tooltip=tipAnchor),
+  input.float(100.0, "Height", minval=0.00000001, step=0.01, inline="s100d", group="Ticker 100"),
+  input.float(100.0, "Interval", minval=0.00000001, step=0.01, inline="s100d", group="Ticker 100", tooltip=tipSize),
+  input.color(defFill, "Fill", inline="s100e", group="Ticker 100"),
+  input.color(defBorder, "Border", inline="s100e", group="Ticker 100"))
+
+////////////////////////////////////////////////////////////////////////////////
+//// Helpers
+////////////////////////////////////////////////////////////////////////////////
+
+// Strip the "EXCHANGE:" prefix, if any
+tickerOf(string s) =>
+    parts = str.split(s, ":")
+    array.size(parts) > 1 ? array.get(parts, array.size(parts) - 1) : s
+
+symMatches(string s) =>
+    bool result = false
+    if s != ""
+        if matchMode == "Ticker Only"
+            result := tickerOf(s) == syminfo.ticker
+        else
+            result := s == syminfo.prefix + ":" + syminfo.ticker or s == syminfo.tickerid
+    result
+
+////////////////////////////////////////////////////////////////////////////////
+//// Draw
+////////////////////////////////////////////////////////////////////////////////
+
+// Symbol-type gate for this asset group
+groupTypes = array.from("crypto")
+groupOk    = not groupOnly or array.includes(groupTypes, syminfo.type)
+
+// Inputs and syminfo are fixed for the whole run, so the grid is drawn once on
+// the first (and only) calculated bar. xloc.bar_time keeps the anchor
+// time-stable; extend.right runs each box to the right edge indefinitely.
+if barstate.isfirst and groupOk
+    slots = array.from(
+      s1, s2, s3, s4, s5, s6, s7, s8, s9, s10,
+      s11, s12, s13, s14, s15, s16, s17, s18, s19, s20,
+      s21, s22, s23, s24, s25, s26, s27, s28, s29, s30,
+      s31, s32, s33, s34, s35, s36, s37, s38, s39, s40,
+      s41, s42, s43, s44, s45, s46, s47, s48, s49, s50,
+      s51, s52, s53, s54, s55, s56, s57, s58, s59, s60,
+      s61, s62, s63, s64, s65, s66, s67, s68, s69, s70,
+      s71, s72, s73, s74, s75, s76, s77, s78, s79, s80,
+      s81, s82, s83, s84, s85, s86, s87, s88, s89, s90,
+      s91, s92, s93, s94, s95, s96, s97, s98, s99, s100)
+
+    // First enabled slot matching the chart's symbol wins; stop scanning there.
+    GridSlot active = na
+    for slot in slots
+        if slot.enabled and slot.sym != ""
+            if symMatches(slot.sym)
+                active := slot
+                break
+
+    if not na(active)
+        // i = 0 → anchor box, i > 0 → boxes above, i < 0 → boxes below
+        for i = -boxesPerSide to boxesPerSide
+            topPrice = active.anchorPrice + i * active.step
+            box.new(active.anchorTime, topPrice, active.anchorTime, topPrice - active.height, border_color=active.borderCol, border_width=borderWidth, bgcolor=active.fillCol, xloc=xloc.bar_time, extend=extend.right)
