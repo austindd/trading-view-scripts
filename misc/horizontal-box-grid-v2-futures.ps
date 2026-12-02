@@ -72,21 +72,21 @@ var GridSlot s2 = GridSlot.new(
 
 var GridSlot s3 = GridSlot.new(
   input.bool(true, "", inline="s3a", group="Ticker 3"),
-  input.symbol("", "Ticker", inline="s3a", group="Ticker 3", tooltip=tipSym),
+  input.symbol("CBOT_MINI:MYM1!", "Ticker", inline="s3a", group="Ticker 3", tooltip=tipSym),
   input.time(defTime, "Anchor Time", inline="s3b", group="Ticker 3"),
-  input.price(0.0, "Anchor Price", inline="s3c", group="Ticker 3", tooltip=tipAnchor),
-  input.float(10.0, "Height", minval=0.0001, step=0.25, inline="s3d", group="Ticker 3"),
-  input.float(10.0, "Interval", minval=0.0001, step=0.25, inline="s3d", group="Ticker 3", tooltip=tipSize),
+  input.price(51520.0, "Anchor Price", inline="s3c", group="Ticker 3", tooltip=tipAnchor),
+  input.float(40.0, "Height", minval=0.0001, step=0.25, inline="s3d", group="Ticker 3"),
+  input.float(100.0, "Interval", minval=0.0001, step=0.25, inline="s3d", group="Ticker 3", tooltip=tipSize),
   input.color(defFill, "Fill", inline="s3e", group="Ticker 3"),
   input.color(defBorder, "Border", inline="s3e", group="Ticker 3"))
 
 var GridSlot s4 = GridSlot.new(
   input.bool(true, "", inline="s4a", group="Ticker 4"),
-  input.symbol("", "Ticker", inline="s4a", group="Ticker 4", tooltip=tipSym),
+  input.symbol("CME_MINI:RTY1!", "Ticker", inline="s4a", group="Ticker 4", tooltip=tipSym),
   input.time(defTime, "Anchor Time", inline="s4b", group="Ticker 4"),
-  input.price(0.0, "Anchor Price", inline="s4c", group="Ticker 4", tooltip=tipAnchor),
-  input.float(10.0, "Height", minval=0.0001, step=0.25, inline="s4d", group="Ticker 4"),
-  input.float(10.0, "Interval", minval=0.0001, step=0.25, inline="s4d", group="Ticker 4", tooltip=tipSize),
+  input.price(2801.0, "Anchor Price", inline="s4c", group="Ticker 4", tooltip=tipAnchor),
+  input.float(2.0, "Height", minval=0.0001, step=0.25, inline="s4d", group="Ticker 4"),
+  input.float(5.0, "Interval", minval=0.0001, step=0.25, inline="s4d", group="Ticker 4", tooltip=tipSize),
   input.color(defFill, "Fill", inline="s4e", group="Ticker 4"),
   input.color(defBorder, "Border", inline="s4e", group="Ticker 4"))
 
