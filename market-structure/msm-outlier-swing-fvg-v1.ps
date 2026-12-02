@@ -432,7 +432,9 @@ pickFvg(Htf st, Ltf lt, float v, float thr, float sStart, int sBar, float sEnd, 
     string swingTxt = st.name + " " + (up ? "up" : "down") + " swing " + fmtPx(sStart) + " → " + fmtPx(sEnd) + " (" + fmtSize(v) + ")"
     if na(best)
         st.nNoFvg := st.nNoFvg + 1
-    else
+    // Separate single-branch if: as the function's last statement, an if/else
+    // would need both branches to end in the same type.
+    if not na(best)
         // Replay touch / break over the bars between the gap and confirmation.
         int touchBar = na
         int breakBar = na
@@ -510,14 +512,15 @@ updatePicks(Htf st) =>
                     st.evTouch := true
                     if dynAlerts and alTouch
                         addMsg(st, st.name + " › " + ltfName + " FVG " + fmtPx(p.f.bot) + " – " + fmtPx(p.f.top) + " touched")
-                if brokeAt(p.f, 0)
+                bool brk = brokeAt(p.f, 0)
+                if brk
                     markBroken(p, bar_index)
                     st.evBreak := true
                     if dynAlerts and alBreak
                         addMsg(st, st.name + " › " + ltfName + " FVG " + fmtPx(p.f.bot) + " – " + fmtPx(p.f.top) + " broken")
                     if not keepBroken
                         array.remove(st.picks, i)
-                else
+                if not brk
                     box.set_right(p.bx, bar_index + extendBars)
                     if not na(p.lbl)
                         label.set_x(p.lbl, bar_index + extendBars)
