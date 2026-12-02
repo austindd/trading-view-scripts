@@ -1,0 +1,702 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("MSM Outlier Swing FVG V1 [SB]", "MSM Outlier FVG [SB]", overlay = true
+  , max_bars_back    = 5000
+  , max_lines_count  = 500
+  , max_labels_count = 500
+  , max_boxes_count  = 500)
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+//
+// For every HTF swing that MSM Outlier Swings V1 would flag, finds the largest
+// LTF fair value gap formed inside that swing and draws it.
+//
+// HTF outlier swings: identical to MSM Outlier Swings V1 — the MSM V9 point
+// engine runs on HTF candles aggregated from chart bars, each swing (all, or
+// gap-forming only) is measured and compared with the rolling distribution of
+// the swings BEFORE it (percentile / mean + kσ / k × median, after a minimum
+// sample count). The decision is final when made and never repaints.
+//
+// LTF FVGs: the standard 3-candle pattern on LTF candles aggregated from chart
+// bars (bullish: candle 3 low > candle 1 high; bearish: candle 3 high < candle 1
+// low), recorded with the chart bars of candle 1 and candle 3. LTF candles are
+// closed on their confirmed last chart bar (falling back to the first bar of the
+// next period), the same way as the HTF engine, and are processed before the
+// HTF engine on each bar, so an FVG completed on the bar that confirms a swing
+// is already known.
+//
+// "Inside the swing": candle 1 ends at or after the swing's origin bar and
+// candle 3 starts at or before the swing's end bar. By default the FVG must also
+// point the swing's way (bullish FVGs in up swings). "Largest" = gap height in
+// price; ties go to the earliest gap.
+//
+// The swing is only known when MSM confirms its end point, some bars after the
+// swing ended. At that point the chosen FVG's touched / broken status is
+// replayed over the bars since it formed, so it is drawn exactly as it would
+// look had it been tracked from formation. Replay is limited to 5000 bars.
+//
+// Drawing follows FVG MTF Origin V1: an origin wedge from candle 1's close to
+// candle 3's open, then a box from candle 3 extending right until broken.
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+grpTf = "Timeframes"
+htfIn = input.timeframe("60", "Swing Timeframe (HTF)", group = grpTf, tooltip = "Timeframe whose MSM swings are tested for outliers. Must be >= the FVG timeframe.")
+ltfIn = input.timeframe("",   "FVG Timeframe (LTF)",   group = grpTf, tooltip = "Timeframe the FVGs are found on. Blank = chart timeframe. Must be >= the chart timeframe.")
+
+grpSwing = "Swings"
+swingPool      = input.string("All Swings", "Swing Pool", options = ["Gap-Forming Swings", "All Swings"], group = grpSwing, tooltip = "Gap-Forming: only swings whose next opposing structure point does not get back to the point before the swing (the Better FVGs gap). All: every MSM swing.")
+swingDirection = input.string("Both", "Swing Direction", options = ["Both", "Up Swings Only", "Down Swings Only"], group = grpSwing, tooltip = "Applies to both the distribution and the swings searched. Up = low → high.")
+measureUnit    = input.string("Percent", "Measure Size In", options = ["Percent", "Price"], group = grpSwing, tooltip = "Percent (of the swing's origin) keeps old and new swings comparable when price has moved a lot over the sampled history.")
+sampleLen      = input.int(5000, "Swings To Sample", minval = 10, maxval = 100000, group = grpSwing)
+
+grpOut = "Outliers"
+outMethod  = input.string("Percentile", "Method", options = ["Percentile", "Std Devs Above Mean", "Multiple Of Median"], group = grpOut)
+outPct     = input.float(95.0, "Percentile", minval = 50, maxval = 99.9, step = 0.5, group = grpOut, tooltip = "Percentile method: the swing must be bigger than this percentile of prior swings. 95 = top 5%.")
+outZ       = input.float(2.0, "Std Devs", minval = 0, step = 0.25, group = grpOut, tooltip = "Std Devs method: the swing must be more than mean + k × standard deviation.")
+outMult    = input.float(2.5, "Median Multiple", minval = 1, step = 0.25, group = grpOut, tooltip = "Median method: the swing must be more than k × the median swing.")
+minSamples = input.int(30, "Min Samples Before Flagging", minval = 5, maxval = 1000, group = grpOut, tooltip = "Nothing is flagged until the HTF has seen this many swings.")
+
+grpFvg = "FVGs"
+fvgDir     = input.string("With Swing", "FVG Direction", options = ["With Swing", "Any"], group = grpFvg, tooltip = "With Swing: only bullish FVGs count in up swings and bearish FVGs in down swings. Any: the largest gap of either direction.")
+breakPref  = input.string("Close", "Break Condition", options = ["Close", "Wick"], group = grpFvg, tooltip = "Broken when price passes completely through the gap: a close beyond it, or any wick beyond it.")
+fvgHistLen = input.int(3000, "LTF FVGs Remembered", minval = 100, maxval = 50000, group = grpFvg, tooltip = "How many recent LTF FVGs are kept to search when a swing is confirmed. Raise it if long swings on a low LTF miss early gaps.")
+maxKeep    = input.int(25, "Max FVGs Drawn", minval = 1, maxval = 100, group = grpFvg, tooltip = "Oldest drawn FVG (with its swing drawings) is removed beyond this.")
+keepBroken = input.bool(true, "Keep Broken FVGs", group = grpFvg, tooltip = "Keep broken FVGs, cut off at the breaking bar. If off they are deleted (FVGs already broken when their swing is confirmed are not drawn).")
+extendBars = input.int(10, "Extend Right (bars)", minval = 0, maxval = 200, group = grpFvg)
+
+grpDisp = "Display"
+bullCol      = input.color(#089981, "Bull", inline = "c", group = grpDisp)
+bearCol      = input.color(#f23645, "Bear", inline = "c", group = grpDisp)
+showWedge    = input.bool(true, "Show Origin Wedge", group = grpDisp)
+showLabel    = input.bool(true, "Show Label", group = grpDisp, tooltip = "HTF › LTF label at the box's right edge. Hover for the swing, the gap and how many gaps the swing contained.")
+labelSize    = input.string("tiny", "Label Size", options = ["tiny", "small", "normal"], group = grpDisp)
+showLeg      = input.bool(true, "Show Swing Leg", group = grpDisp, tooltip = "Dotted line from the outlier swing's origin to its end.")
+showSwingBox = input.bool(false, "Show Swing Box", group = grpDisp, tooltip = "Faint box from the swing's origin bar to its end bar, spanning its low to high.")
+colorOnTouch = input.bool(true, "Fade On Touch", group = grpDisp)
+fillTransp   = input.int(80, "Fill Transparency", minval = 0, maxval = 100, group = grpDisp)
+touchTransp  = input.int(90, "Touched Transparency", minval = 0, maxval = 100, group = grpDisp)
+brokenTransp = input.int(96, "Broken Transparency", minval = 0, maxval = 100, group = grpDisp)
+borderTransp = input.int(40, "Border Transparency", minval = 0, maxval = 100, group = grpDisp)
+showTable    = input.bool(true, "Show Info Table", group = grpDisp)
+
+grpAlert = "Alerts"
+dynAlerts = input.bool(true, "Send Dynamic Alerts", group = grpAlert, tooltip = "Fire alert() messages with prices. Requires an alert created with 'Any alert() function call'. The static alert conditions work regardless.")
+alNew     = input.bool(true, "New FVG", inline = "al", group = grpAlert)
+alTouch   = input.bool(true, "Touched", inline = "al", group = grpAlert)
+alBreak   = input.bool(true, "Broken",  inline = "al", group = grpAlert)
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+// One LTF FVG, as recorded when its third candle closes.
+type FvgRec
+    bool  bull
+    float top
+    float bot
+    int   c1Start                 // first chart bar of candle 1
+    int   apexBar                 // last chart bar of candle 1 (wedge apex)
+    int   leftBar                 // first chart bar of candle 3 (box left)
+    int   c3End                   // last chart bar of candle 3
+
+// The largest FVG of one outlier swing, with its drawings.
+type Pick
+    FvgRec   f
+    int      createdBar           // chart bar the swing was confirmed on
+    bool     touched = false
+    bool     broken  = false
+    box      bx      = na
+    line     flatLn  = na
+    line     slantLn = na
+    linefill lf      = na
+    label    lbl     = na
+    line     leg     = na
+    box      swBx    = na
+
+// LTF candle aggregation + FVG history.
+type Ltf
+    bool          on
+    float         cH     = na
+    float         cL     = na
+    int           cStart = na
+    bool          cOpen  = false
+    array<float>  hH                // last 3 completed candles, index 0 = newest
+    array<float>  lH
+    array<int>    sH
+    array<int>    eH
+    array<FvgRec> fvgs              // oldest first
+
+// HTF candle aggregation, structure engine, distribution, picks.
+type Htf
+    string        name
+    bool          on
+    // developing candle
+    float         cO       = na
+    float         cH       = na
+    float         cL       = na
+    float         cC       = na
+    int           cStart   = na
+    bool          cOpen    = false
+    // previous completed candle
+    float         pH       = na
+    float         pL       = na
+    // MSM state machine
+    bool          ready    = false
+    bool          lookLow  = false
+    bool          lookHigh = false
+    float         vHigh    = na
+    float         vLow     = na
+    int           vHighBar = na
+    int           vLowBar  = na
+    // last 3 structure points, oldest first
+    array<float>  pts
+    array<int>    ptBars
+    // swing-size distribution: samples in arrival order + a sorted copy
+    array<float>  samples
+    array<float>  sorted
+    float         sum      = 0.0
+    float         sumSq    = 0.0
+    // results
+    int           nOutliers = 0
+    int           nNoFvg    = 0
+    array<Pick>   picks
+    // per-bar events
+    bool          evNew    = false
+    bool          evTouch  = false
+    bool          evBreak  = false
+    string        msg      = ""
+
+// ============================================================================
+// CONSTANTS
+// ============================================================================
+
+breakOnWick = breakPref == "Wick"
+lblSize     = labelSize == "normal" ? size.normal : labelSize == "small" ? size.small : size.tiny
+MAX_BACK    = 4999                  // deepest history offset any scan uses
+
+// Kept inline so they stay "simple string" for timeframe.change() / time_close().
+htfRes = htfIn == "" ? timeframe.period : htfIn
+ltfRes = ltfIn == "" ? timeframe.period : ltfIn
+
+chartSec = timeframe.in_seconds(timeframe.period)
+ltfOk    = timeframe.in_seconds(ltfRes) >= chartSec
+htfOk    = ltfOk and timeframe.in_seconds(htfRes) >= timeframe.in_seconds(ltfRes)
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+// "5" -> "5m", "60" -> "1h", "240" -> "4h", "D" -> "D".
+tfName(string tf) =>
+    float n    = str.tonumber(tf)
+    string out = tf
+    if not na(n)
+        out := n >= 60 and n % 60 == 0 ? str.tostring(n / 60) + "h" : str.tostring(n) + "m"
+    out
+
+appendName(string list, string nm, string sep) =>
+    list == "" ? nm : list + sep + nm
+
+fmtPx(float p) =>
+    str.tostring(p, format.mintick)
+
+fmtSize(float v) =>
+    measureUnit == "Percent" ? str.tostring(v, "#.##") + "%" : str.tostring(v, format.mintick)
+
+fmtTime(int t) =>
+    na(t) ? "n/a" : str.format_time(t, "yyyy-MM-dd HH:mm", syminfo.timezone)
+
+// Open time of a chart bar, na when it is beyond the history buffer.
+barTime(int b) =>
+    int t   = na
+    int off = bar_index - b
+    if off >= 0 and off <= MAX_BACK
+        t := time[off]
+    t
+
+ltfName = tfName(ltfRes)
+
+// Highest high over chart bars [fromBar, toBar]; ties go to the most recent bar
+// (same as MSM's findHighestBetween).
+highestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float h = high[bar_index - b]
+            if na(best) or h > best
+                best    := h
+                bestBar := b
+    [best, bestBar]
+
+lowestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float l = low[bar_index - b]
+            if na(best) or l < best
+                best    := l
+                bestBar := b
+    [best, bestBar]
+
+// ============================================================================
+// DISTRIBUTION
+// ============================================================================
+
+// Index of the first element >= v in an ascending array (= count of elements < v).
+lowerBound(array<float> a, float v) =>
+    int lo = 0
+    int hi = array.size(a)
+    while lo < hi
+        int mid = math.floor((lo + hi) / 2)
+        if array.get(a, mid) < v
+            lo := mid + 1
+        else
+            hi := mid
+    lo
+
+addSample(Htf st, float v) =>
+    array.push(st.samples, v)
+    array.insert(st.sorted, lowerBound(st.sorted, v), v)
+    st.sum   := st.sum + v
+    st.sumSq := st.sumSq + v * v
+    if array.size(st.samples) > sampleLen
+        float old = array.shift(st.samples)
+        array.remove(st.sorted, lowerBound(st.sorted, old))
+        st.sum   := st.sum - old
+        st.sumSq := st.sumSq - old * old
+
+median(Htf st) =>
+    int n = array.size(st.sorted)
+    float m = na
+    if n > 0
+        int k = int(math.floor(n / 2))
+        m := n % 2 == 1 ? array.get(st.sorted, k) : (array.get(st.sorted, k - 1) + array.get(st.sorted, k)) / 2
+    m
+
+// Current outlier threshold, na until the HTF has enough samples.
+threshold(Htf st) =>
+    int n = array.size(st.sorted)
+    float thr = na
+    if n >= minSamples and n > 0
+        if outMethod == "Percentile"
+            int k = math.min(n - 1, math.max(0, int(math.ceil(outPct / 100 * n)) - 1))
+            thr := array.get(st.sorted, k)
+        else if outMethod == "Std Devs Above Mean"
+            float m = st.sum / n
+            thr := m + outZ * math.sqrt(math.max(0, st.sumSq / n - m * m))
+        else
+            thr := outMult * median(st)
+    thr
+
+methodText() =>
+    outMethod == "Percentile" ? "p" + str.tostring(outPct) : outMethod == "Std Devs Above Mean" ? "mean + " + str.tostring(outZ) + "σ" : str.tostring(outMult) + "× median"
+
+// ============================================================================
+// LTF FVGs
+// ============================================================================
+
+newLtf(bool on) =>
+    Ltf.new(on = on, hH = array.new<float>(), lH = array.new<float>(), sH = array.new<int>(), eH = array.new<int>(), fvgs = array.new<FvgRec>())
+
+// A LTF candle closed on endBar: push it and test the last three for an FVG.
+closeLtf(Ltf lt, int endBar) =>
+    array.unshift(lt.hH, lt.cH)
+    array.unshift(lt.lH, lt.cL)
+    array.unshift(lt.sH, lt.cStart)
+    array.unshift(lt.eH, endBar)
+    if array.size(lt.hH) > 3
+        array.pop(lt.hH)
+        array.pop(lt.lH)
+        array.pop(lt.sH)
+        array.pop(lt.eH)
+    if array.size(lt.hH) == 3
+        float h1 = array.get(lt.hH, 2)
+        float l1 = array.get(lt.lH, 2)
+        float h3 = array.get(lt.hH, 0)
+        float l3 = array.get(lt.lH, 0)
+        bool bullGap = l3 > h1
+        bool bearGap = h3 < l1
+        if bullGap or bearGap
+            array.push(lt.fvgs, FvgRec.new(
+              bull    = bullGap,
+              top     = bullGap ? l3 : l1,
+              bot     = bullGap ? h1 : h3,
+              c1Start = array.get(lt.sH, 2),
+              apexBar = array.get(lt.eH, 2),
+              leftBar = array.get(lt.sH, 0),
+              c3End   = array.get(lt.eH, 0)))
+            if array.size(lt.fvgs) > fvgHistLen
+                array.shift(lt.fvgs)
+
+processLtf(Ltf lt, bool newPeriod, bool lastOfPeriod) =>
+    if lt.on
+        if newPeriod or na(lt.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if lt.cOpen
+                closeLtf(lt, bar_index - 1)
+            lt.cH     := high
+            lt.cL     := low
+            lt.cStart := bar_index
+            lt.cOpen  := true
+        else if lt.cOpen
+            lt.cH := math.max(lt.cH, high)
+            lt.cL := math.min(lt.cL, low)
+        if lt.cOpen and lastOfPeriod
+            closeLtf(lt, bar_index)
+            lt.cOpen := false
+
+// ============================================================================
+// PICKS (drawing + lifecycle)
+// ============================================================================
+
+addMsg(Htf st, string s) =>
+    st.msg := appendName(st.msg, s, "; ")
+
+fvgCol(Pick p) =>
+    p.f.bull ? bullCol : bearCol
+
+deletePick(Pick p) =>
+    linefill.delete(p.lf)
+    line.delete(p.flatLn)
+    line.delete(p.slantLn)
+    box.delete(p.bx)
+    label.delete(p.lbl)
+    line.delete(p.leg)
+    box.delete(p.swBx)
+
+// Is the gap broken / touched by the bar `off` bars back?
+brokeAt(FvgRec f, int off) =>
+    f.bull ? (breakOnWick ? low[off] < f.bot : close[off] < f.bot) : (breakOnWick ? high[off] > f.top : close[off] > f.top)
+
+touchedAt(FvgRec f, int off) =>
+    high[off] >= f.bot and low[off] <= f.top
+
+markTouched(Pick p) =>
+    p.touched := true
+    if colorOnTouch
+        color c = fvgCol(p)
+        box.set_bgcolor(p.bx, color.new(c, touchTransp))
+        if not na(p.lf)
+            linefill.set_color(p.lf, color.new(c, touchTransp))
+
+// Freeze at brokenBar (or delete when broken gaps are not kept).
+markBroken(Pick p, int brokenBar) =>
+    p.broken := true
+    if keepBroken
+        color c = fvgCol(p)
+        box.set_right(p.bx, brokenBar)
+        box.set_bgcolor(p.bx, color.new(c, brokenTransp))
+        box.set_border_style(p.bx, line.style_dashed)
+        if not na(p.lf)
+            linefill.set_color(p.lf, color.new(c, brokenTransp))
+            line.set_style(p.flatLn, line.style_dashed)
+            line.set_style(p.slantLn, line.style_dashed)
+        if not na(p.lbl)
+            label.set_x(p.lbl, brokenBar)
+            label.set_textcolor(p.lbl, color.new(c, 50))
+    else
+        deletePick(p)
+
+// Search the LTF FVG history for the largest gap inside the swing; draw it.
+pickFvg(Htf st, Ltf lt, float v, float thr, float sStart, int sBar, float sEnd, int eBar, int endBar) =>
+    bool   up    = sEnd > sStart
+    FvgRec best  = na
+    int    count = 0
+    int    n     = array.size(lt.fvgs)
+    if n > 0
+        // Newest first; candle 1's end only gets earlier, so stop once it is
+        // before the swing's origin. ">=" lets earlier gaps win ties.
+        for i = n - 1 to 0
+            FvgRec f = array.get(lt.fvgs, i)
+            if f.apexBar < sBar
+                break
+            if f.leftBar <= eBar and (fvgDir == "Any" or f.bull == up)
+                count += 1
+                if na(best)
+                    best := f
+                else if f.top - f.bot >= best.top - best.bot
+                    best := f
+
+    st.nOutliers := st.nOutliers + 1
+    string swingTxt = st.name + " " + (up ? "up" : "down") + " swing " + fmtPx(sStart) + " → " + fmtPx(sEnd) + " (" + fmtSize(v) + ")"
+    if na(best)
+        st.nNoFvg := st.nNoFvg + 1
+    else
+        // Replay touch / break over the bars between the gap and confirmation.
+        int touchBar = na
+        int breakBar = na
+        int from = math.max(best.c3End + 1, bar_index - MAX_BACK)
+        if bar_index - 1 >= from
+            for b = from to bar_index - 1
+                int off = bar_index - b
+                if na(touchBar) and touchedAt(best, off)
+                    touchBar := b
+                if brokeAt(best, off)
+                    breakBar := b
+                    break
+
+        // Already broken and broken gaps are not kept: nothing to draw.
+        if na(breakBar) or keepBroken
+            float gap  = best.top - best.bot
+            float swH  = math.abs(sEnd - sStart)
+            int   nS   = array.size(st.sorted)
+            float rank = nS > 0 ? float(lowerBound(st.sorted, v)) / nS * 100 : na
+            string tip = "Outlier " + swingTxt +
+                 "\nBigger than " + str.tostring(rank, "#.#") + "% of " + str.tostring(nS) + " prior swings (threshold " + methodText() + " = " + fmtSize(thr) + ")" +
+                 "\n\nLargest of " + str.tostring(count) + " " + ltfName + " FVG" + (count == 1 ? "" : "s") + " in the swing" +
+                 "\n" + (best.bull ? "Bullish" : "Bearish") + " " + fmtPx(best.bot) + " – " + fmtPx(best.top) +
+                 "\nHeight " + fmtPx(gap) + (swH > 0 ? " (" + str.tostring(gap / swH * 100, "#.#") + "% of swing)" : "") +
+                 "\nFormed " + fmtTime(barTime(best.leftBar)) +
+                 "\nSwing " + fmtTime(barTime(sBar)) + " → " + fmtTime(barTime(eBar)) +
+                 "\nConfirmed @ " + fmtTime(barTime(endBar))
+
+            Pick p = Pick.new(f = best, createdBar = endBar)
+            color c   = best.bull ? bullCol : bearCol
+            color swC = up ? bullCol : bearCol
+            color bg  = color.new(c, fillTransp)
+            color bd  = color.new(c, borderTransp)
+            p.bx := box.new(best.leftBar, best.top, bar_index + extendBars, best.bot, border_color = bd, border_width = 1, bgcolor = bg)
+            if showWedge and best.leftBar > best.apexBar
+                float flatY  = best.bull ? best.bot : best.top      // level created by candle 1
+                float slantY = best.bull ? best.top : best.bot      // level created by candle 3
+                p.flatLn  := line.new(best.apexBar, flatY, best.leftBar, flatY,  color = bd, width = 1)
+                p.slantLn := line.new(best.apexBar, flatY, best.leftBar, slantY, color = bd, width = 1)
+                p.lf      := linefill.new(p.flatLn, p.slantLn, bg)
+            if showLabel
+                p.lbl := label.new(bar_index + extendBars, math.avg(best.top, best.bot), st.name + " › " + ltfName
+                  , style     = label.style_label_left
+                  , color     = color.new(c, 100)
+                  , textcolor = c
+                  , size      = lblSize
+                  , tooltip   = tip)
+            if showLeg
+                p.leg := line.new(sBar, sStart, eBar, sEnd, color = color.new(swC, 50), width = 1, style = line.style_dotted)
+            if showSwingBox
+                p.swBx := box.new(sBar, math.max(sStart, sEnd), eBar, math.min(sStart, sEnd), border_color = color.new(swC, 80), border_width = 1, bgcolor = color.new(swC, 95))
+
+            if not na(touchBar)
+                markTouched(p)
+            if not na(breakBar)
+                markBroken(p, breakBar)
+
+            array.push(st.picks, p)
+            if array.size(st.picks) > maxKeep
+                deletePick(array.shift(st.picks))
+
+            st.evNew := true
+            if dynAlerts and alNew
+                addMsg(st, "largest " + ltfName + " " + (best.bull ? "bullish" : "bearish") + " FVG " + fmtPx(best.bot) + " – " + fmtPx(best.top) + " in outlier " + swingTxt)
+
+// Per-bar touch / break tracking for live picks.
+updatePicks(Htf st) =>
+    int n = array.size(st.picks)
+    if n > 0
+        for i = n - 1 to 0
+            Pick p = array.get(st.picks, i)
+            if not p.broken
+                if not p.touched and touchedAt(p.f, 0)
+                    markTouched(p)
+                    st.evTouch := true
+                    if dynAlerts and alTouch
+                        addMsg(st, st.name + " › " + ltfName + " FVG " + fmtPx(p.f.bot) + " – " + fmtPx(p.f.top) + " touched")
+                if brokeAt(p.f, 0)
+                    markBroken(p, bar_index)
+                    st.evBreak := true
+                    if dynAlerts and alBreak
+                        addMsg(st, st.name + " › " + ltfName + " FVG " + fmtPx(p.f.bot) + " – " + fmtPx(p.f.top) + " broken")
+                    if not keepBroken
+                        array.remove(st.picks, i)
+                else
+                    box.set_right(p.bx, bar_index + extendBars)
+                    if not na(p.lbl)
+                        label.set_x(p.lbl, bar_index + extendBars)
+
+// ============================================================================
+// HTF STRUCTURE ENGINE
+// ============================================================================
+
+newHtf(string tf, bool on) =>
+    Htf.new(
+      name    = tfName(tf),
+      on      = on,
+      pts     = array.new<float>(),
+      ptBars  = array.new<int>(),
+      samples = array.new<float>(),
+      sorted  = array.new<float>(),
+      picks   = array.new<Pick>())
+
+// A swing is complete: measure it, test it against the prior distribution,
+// then add it to the distribution.
+onSwing(Htf st, Ltf lt, float sStart, int sBar, float sEnd, int eBar, int endBar) =>
+    bool up = sEnd > sStart
+    bool wanted = swingDirection == "Both" or (swingDirection == "Up Swings Only" and up) or (swingDirection == "Down Swings Only" and not up)
+    if wanted
+        float d = math.abs(sEnd - sStart)
+        float v = measureUnit == "Percent" ? (sStart != 0 ? d / math.abs(sStart) * 100 : na) : d
+        if not na(v)
+            float thr = threshold(st)
+            if not na(thr) and v > thr
+                pickFvg(st, lt, v, thr, sStart, sBar, sEnd, eBar, endBar)
+            addSample(st, v)
+
+// Record a structure point (Z) and evaluate the swing it completes.
+addPoint(Htf st, Ltf lt, bool isHigh, float price, int bar, int endBar) =>
+    int n = array.size(st.pts)
+    if swingPool == "All Swings"
+        if n >= 1
+            onSwing(st, lt, array.get(st.pts, n - 1), array.get(st.ptBars, n - 1), price, bar, endBar)
+    else if n >= 3
+        // W, X, Y = last three points. Swing X -> Y qualifies when Z stays beyond W.
+        float w = array.get(st.pts, n - 3)
+        if isHigh ? price < w : price > w
+            onSwing(st, lt, array.get(st.pts, n - 2), array.get(st.ptBars, n - 2), array.get(st.pts, n - 1), array.get(st.ptBars, n - 1), endBar)
+
+    array.push(st.pts, price)
+    array.push(st.ptBars, bar)
+    if array.size(st.pts) > 3
+        array.shift(st.pts)
+        array.shift(st.ptBars)
+
+// Run MSM V9's point-producing state machine on one completed candle whose last
+// chart bar is endBar. Extremes are scanned over chart bars, exactly like MSM's
+// findLowestBetween / findHighestBetween (which exclude the valid level's own bar).
+closeCandle(Htf st, Ltf lt, int endBar) =>
+    float o = st.cO
+    float h = st.cH
+    float l = st.cL
+    float c = st.cC
+
+    bool bearBreakdown = c < o and c < st.pL      // false while pL is na
+    bool bullBreakout  = c > o and c > st.pH
+
+    if not st.ready
+        // Initialisation: first bearish breakdown -> highest high in history.
+        if bearBreakdown
+            [hp, hb] = highestIn(0, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.ready    := true
+                st.lookLow  := true
+                addPoint(st, lt, true, hp, hb, endBar)
+    else if st.lookLow
+        // Bullish BOS (close above the valid high) or a bullish breakout candle
+        // confirms the low of the pullback.
+        if (not na(st.vHigh) and not na(st.vLow) and c > st.vHigh) or bullBreakout
+            [lp, lb] = lowestIn(st.vHighBar + 1, endBar)
+            if not na(lp)
+                st.vLow     := lp
+                st.vLowBar  := lb
+                st.lookLow  := false
+                st.lookHigh := true
+                addPoint(st, lt, false, lp, lb, endBar)
+    else if st.lookHigh
+        if (not na(st.vLow) and not na(st.vHigh) and c < st.vLow) or bearBreakdown
+            [hp, hb] = highestIn(st.vLowBar + 1, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.lookHigh := false
+                st.lookLow  := true
+                addPoint(st, lt, true, hp, hb, endBar)
+
+    st.pH := h
+    st.pL := l
+
+// Advance the HTF by one chart bar.
+//   newPeriod    = first chart bar of a new HTF candle
+//   lastOfPeriod = confirmed last chart bar of the current HTF candle
+processHtf(Htf st, Ltf lt, bool newPeriod, bool lastOfPeriod) =>
+    st.evNew   := false
+    st.evTouch := false
+    st.evBreak := false
+    st.msg     := ""
+    if st.on
+        if newPeriod or na(st.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if st.cOpen
+                closeCandle(st, lt, bar_index - 1)
+            st.cO     := open
+            st.cH     := high
+            st.cL     := low
+            st.cC     := close
+            st.cStart := bar_index
+            st.cOpen  := true
+        else if st.cOpen
+            st.cH := math.max(st.cH, high)
+            st.cL := math.min(st.cL, low)
+            st.cC := close
+        if st.cOpen and lastOfPeriod
+            closeCandle(st, lt, bar_index)
+            st.cOpen := false
+        updatePicks(st)
+
+// Last bar: keep live labels just right of the current bar.
+refreshPicks(Htf st) =>
+    int n = array.size(st.picks)
+    if n > 0
+        for i = 0 to n - 1
+            Pick p = array.get(st.picks, i)
+            if not p.broken and not na(p.lbl)
+                label.set_x(p.lbl, bar_index + extendBars)
+
+// ============================================================================
+// STATE & MAIN
+// ============================================================================
+
+var Ltf ltfSt = newLtf(htfOk)
+var Htf htfSt = newHtf(htfRes, htfOk)
+
+// Series calls at global scope so they run on every bar.
+newL  = timeframe.change(ltfRes)
+newH  = timeframe.change(htfRes)
+tcL   = time_close(ltfRes)
+tcH   = time_close(htfRes)
+lastL = barstate.isconfirmed and not na(tcL) and time_close >= tcL
+lastH = barstate.isconfirmed and not na(tcH) and time_close >= tcH
+
+// LTF first, so an FVG completed on this bar is known if this bar confirms a swing.
+processLtf(ltfSt, newL, lastL)
+processHtf(htfSt, ltfSt, newH, lastH)
+
+if barstate.islast
+    refreshPicks(htfSt)
+
+// ============================================================================
+// INFO TABLE
+// ============================================================================
+
+var table info = table.new(position.top_right, 1, 2)
+if barstate.islast
+    table.clear(info, 0, 0, 0, 1)
+    if not htfOk
+        table.cell(info, 0, 0, not ltfOk ? "FVG timeframe is below the chart timeframe — nothing drawn" : "Swing timeframe is below the FVG timeframe — nothing drawn", text_color = color.gray, text_size = size.small, text_halign = text.align_right)
+    else if showTable
+        float  thr = threshold(htfSt)
+        string t1  = htfSt.name + " swings  ·  n=" + str.tostring(array.size(htfSt.samples)) + "  ·  " +
+             (na(thr) ? "needs " + str.tostring(minSamples) + " samples" : methodText() + " = " + fmtSize(thr))
+        string t2  = str.tostring(htfSt.nOutliers) + " outliers  ·  " + str.tostring(htfSt.nNoFvg) + " without a " + ltfName + " FVG  ·  " + str.tostring(array.size(ltfSt.fvgs)) + " FVGs remembered"
+        table.cell(info, 0, 0, t1, text_color = color.gray, text_size = size.small, text_halign = text.align_right)
+        table.cell(info, 0, 1, t2, text_color = color.gray, text_size = size.small, text_halign = text.align_right)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(htfSt.evNew,   "Outlier Swing FVG",         "Largest LTF FVG of an outlier HTF swing on {{ticker}}")
+alertcondition(htfSt.evTouch, "Outlier Swing FVG Touched", "Price touched an outlier swing FVG on {{ticker}}")
+alertcondition(htfSt.evBreak, "Outlier Swing FVG Broken",  "Price broke an outlier swing FVG on {{ticker}}")
+
+if dynAlerts and htfSt.msg != ""
+    alert(syminfo.ticker + ": " + htfSt.msg, alert.freq_once_per_bar_close)
