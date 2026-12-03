@@ -1,0 +1,477 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("MSM Low Resistance Liquidity V1 [SB]", "MSM LRL [SB]", overlay = true
+  , max_bars_back    = 5000
+  , max_lines_count  = 500
+  , max_labels_count = 500)
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+//
+// Low resistance liquidity (ICT): a run of adjacent, untaken swing highs (or
+// lows) stepping gently away from price, so a move through them meets little
+// resistance. Swings come from MSM V9's structure engine.
+//
+// Link test, for a newly confirmed swing high H1:
+//   1. Backtrack through earlier MSM swing highs to the most recent one that is
+//      strictly higher than H1: H2.
+//   2. H2's min height = the smaller of its distances to the lows immediately
+//      before and after it (its adjacent MSM points).
+//   3. The link passes when H1 sits in the top third (Zone setting) of that
+//      min-height range: H1 >= H2 - minHeight / 3. H2 is then a "low
+//      resistance high".
+// Chain: if H1 -> H2 passes, H2 becomes the new "H1" and the test repeats
+// (H2 -> H3, H3 -> H4 ...) until a link fails. A chain of at least N highs
+// (default 3: H3 - H2 - H1) is drawn as lines joining the highs, oldest to
+// newest. Lows are mirrored (lower low, bottom third).
+//
+// Everything is decided when H1 is confirmed, from points that already exist,
+// so nothing repaints. Every high in a chain is untaken at that moment: H2 is
+// the first earlier high above H1, so nothing between them traded above H2.
+// When a later high links onto the newest high of a live sequence, that
+// sequence is extended instead of drawing a second, overlapping one.
+//
+// Each high also gets a level line extending right until price trades through
+// it (wick or close), when it turns dotted and stops. Once the sequence's
+// furthest level is taken the whole sequence is run and fades.
+//
+// Structure engine: the point-producing part of MSM V9's state machine (the
+// Better FVGs V1 engine) on candles of the structure timeframe, aggregated
+// locally from chart bars. Points always land on their exact chart bar.
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+grpStr = "Structure"
+structTf  = input.timeframe("", "Structure Timeframe", group = grpStr, tooltip = "Timeframe the MSM engine runs on. Blank = chart timeframe. Must be the chart timeframe or higher.")
+sideIn    = input.string("Both", "Side", options = ["Both", "Highs Only", "Lows Only"], group = grpStr)
+minCount  = input.int(3, "Min Swings In Sequence", minval = 2, maxval = 20, group = grpStr, tooltip = "Swing points a chain must contain before it is drawn. 3 = the newest swing plus two low resistance swings.")
+zonePct   = input.float(33.33, "Zone (% of Min Height)", minval = 1, maxval = 100, step = 1, group = grpStr, tooltip = "The newer swing must sit within this % of the older swing's min height, measured from the older swing's extreme. 33.33 = upper third (highs) / lower third (lows).")
+maxPts    = input.int(2000, "Structure Points Remembered", minval = 50, maxval = 20000, group = grpStr, tooltip = "How far back the backtrack can search.")
+
+grpLvl = "Levels"
+showLevels = input.bool(true, "Show Level Lines", group = grpLvl, tooltip = "A line from each swing in a sequence extending right until price trades through it.")
+takenOn    = input.string("Wick", "Taken When", options = ["Wick", "Close"], group = grpLvl, tooltip = "Wick: any trade beyond the level. Close: a close beyond it.")
+keepRun    = input.bool(true, "Keep Run Sequences", group = grpLvl, tooltip = "Keep sequences whose levels have all been taken, faded. If off they are deleted.")
+maxSeqs    = input.int(30, "Max Sequences", minval = 1, maxval = 100, group = grpLvl, tooltip = "Oldest run sequence is removed first, otherwise the oldest sequence.")
+
+grpSty = "Style"
+hiCol      = input.color(#f23645, "Highs", inline = "c", group = grpSty)
+loCol      = input.color(#089981, "Lows",  inline = "c", group = grpSty)
+linkWidth  = input.int(2, "Link Width", minval = 1, maxval = 5, group = grpSty)
+lvlWidth   = input.int(1, "Level Width", minval = 1, maxval = 5, group = grpSty)
+lvlTransp  = input.int(40, "Level Transparency", minval = 0, maxval = 100, group = grpSty)
+runTransp  = input.int(75, "Run Sequence Transparency", minval = 0, maxval = 100, group = grpSty)
+showLabel  = input.bool(true, "Show Label", group = grpSty, tooltip = "\"LRL n\" at the newest swing of each sequence. Hover for the prices and the link tests.")
+labelSize  = input.string("small", "Label Size", options = ["tiny", "small", "normal"], group = grpSty)
+
+grpAlert = "Alerts"
+dynAlerts = input.bool(true, "Send Dynamic Alerts", group = grpAlert, tooltip = "Fire alert() messages with prices. Requires an alert created with 'Any alert() function call'. The static alert conditions work regardless.")
+alNew     = input.bool(true, "New / Extended", inline = "al", group = grpAlert)
+alTaken   = input.bool(true, "Level Taken",    inline = "al", group = grpAlert)
+alRun     = input.bool(true, "Sequence Run",   inline = "al", group = grpAlert)
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+// One drawn LRL sequence; arrays are oldest (furthest from price) first.
+type Seq
+    bool         isHigh
+    int          headId                 // id of the newest point
+    array<float> prices
+    array<int>   bars
+    array<bool>  taken
+    array<line>  links
+    array<line>  levels
+    label        lbl     = na
+    string       tests   = ""           // link test text for the tooltip
+    bool         run     = false
+
+// Candle aggregation + MSM state machine + point history + sequences.
+type Engine
+    bool          on
+    // developing candle
+    float         cO       = na
+    float         cH       = na
+    float         cL       = na
+    float         cC       = na
+    int           cStart   = na
+    bool          cOpen    = false
+    // previous completed candle
+    float         pH       = na
+    float         pL       = na
+    // MSM state machine
+    bool          ready    = false
+    bool          lookLow  = false
+    bool          lookHigh = false
+    float         vHigh    = na
+    float         vLow     = na
+    int           vHighBar = na
+    int           vLowBar  = na
+    // structure points, oldest first (alternate high / low)
+    array<float>  pPrice
+    array<int>    pBar
+    array<bool>   pHigh
+    array<int>    pId
+    int           nextId   = 0
+    array<Seq>    seqs
+    // per-bar events
+    bool          evNew    = false
+    bool          evTaken  = false
+    bool          evRun    = false
+    string        msg      = ""
+
+// ============================================================================
+// CONSTANTS
+// ============================================================================
+
+MAX_BACK  = 4999                  // deepest history offset any scan uses
+zoneFrac  = zonePct / 100
+wantHighs = sideIn != "Lows Only"
+wantLows  = sideIn != "Highs Only"
+takeWick  = takenOn == "Wick"
+lblSize   = labelSize == "normal" ? size.normal : labelSize == "small" ? size.small : size.tiny
+
+// Kept inline so it stays "simple string" for timeframe.change() / time_close().
+tfRes    = structTf == "" ? timeframe.period : structTf
+chartSec = timeframe.in_seconds(timeframe.period)
+tfOk     = timeframe.in_seconds(tfRes) >= chartSec
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+appendName(string list, string nm, string sep) =>
+    list == "" ? nm : list + sep + nm
+
+fmtPx(float p) =>
+    str.tostring(p, format.mintick)
+
+// Highest high over chart bars [fromBar, toBar]; ties go to the most recent bar
+// (same as MSM's findHighestBetween).
+highestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float h = high[bar_index - b]
+            if na(best) or h > best
+                best    := h
+                bestBar := b
+    [best, bestBar]
+
+lowestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float l = low[bar_index - b]
+            if na(best) or l < best
+                best    := l
+                bestBar := b
+    [best, bestBar]
+
+// ============================================================================
+// LRL CHAIN
+// ============================================================================
+
+// Test the link from point `cur` back to the nearest earlier point of the same
+// type beyond it. Returns [index of that point or -1, link text].
+linkFrom(Engine st, int cur) =>
+    bool  isHigh = array.get(st.pHigh, cur)
+    float cp     = array.get(st.pPrice, cur)
+    int   j      = -1
+    int   i      = cur - 1
+    while i >= 0
+        if array.get(st.pHigh, i) == isHigh
+            float p = array.get(st.pPrice, i)
+            if isHigh ? p > cp : p < cp
+                j := i
+                break
+        i -= 1
+    int    res = -1
+    string txt = ""
+    // Needs an adjacent opposite point on both sides of the older swing.
+    if j >= 1 and j + 1 <= cur
+        if array.get(st.pHigh, j - 1) != isHigh and array.get(st.pHigh, j + 1) != isHigh
+            float pj   = array.get(st.pPrice, j)
+            float a    = array.get(st.pPrice, j - 1)
+            float b    = array.get(st.pPrice, j + 1)
+            float minH = isHigh ? math.min(pj - a, pj - b) : math.min(a - pj, b - pj)
+            if minH > 0
+                float edge = isHigh ? pj - minH * zoneFrac : pj + minH * zoneFrac
+                if isHigh ? cp >= edge : cp <= edge
+                    res := j
+                    txt := fmtPx(cp) + " → " + fmtPx(pj) + ": min height " + fmtPx(minH) + ", zone " + (isHigh ? "≥ " : "≤ ") + fmtPx(edge) + " (" + str.tostring((isHigh ? pj - cp : cp - pj) / minH * 100, "#.#") + "% in)"
+    [res, txt]
+
+// Recursive chain from point k: indices newest first, plus the link texts.
+chainFrom(Engine st, int k) =>
+    array<int>    chain = array.from(k)
+    array<string> txts  = array.new<string>()
+    int  cur   = k
+    bool going = true
+    while going
+        [j, t] = linkFrom(st, cur)
+        going := j >= 0
+        if going
+            array.push(chain, j)
+            array.push(txts, t)
+            cur := j
+    [chain, txts]
+
+seqCol(Seq s) =>
+    s.isHigh ? hiCol : loCol
+
+addMsg(Engine st, string s) =>
+    st.msg := appendName(st.msg, s, "; ")
+
+seqTip(Seq s) =>
+    string t = "Low resistance " + (s.isHigh ? "highs" : "lows") + " (" + str.tostring(array.size(s.prices)) + ")"
+    for i = 0 to array.size(s.prices) - 1
+        t += "\n" + fmtPx(array.get(s.prices, i)) + (array.get(s.taken, i) ? "  (taken)" : "")
+    t + "\n\nLinks (newer → older):\n" + s.tests
+
+deleteSeq(Seq s) =>
+    for ln in s.links
+        line.delete(ln)
+    for ln in s.levels
+        line.delete(ln)
+    label.delete(s.lbl)
+
+// Add a swing to the newest end of a sequence: link from the previous head,
+// level line, label moved to the new head.
+pushPoint(Seq s, float price, int bar) =>
+    color c = seqCol(s)
+    int n = array.size(s.prices)
+    if n > 0
+        array.push(s.links, line.new(array.get(s.bars, n - 1), array.get(s.prices, n - 1), bar, price, color = c, width = linkWidth))
+    if showLevels
+        array.push(s.levels, line.new(bar, price, bar_index, price, color = color.new(c, lvlTransp), width = lvlWidth, extend = extend.right))
+    else
+        array.push(s.levels, line(na))
+    array.push(s.prices, price)
+    array.push(s.bars, bar)
+    array.push(s.taken, false)
+    if showLabel
+        label.delete(s.lbl)
+        s.lbl := label.new(bar, price, "LRL " + str.tostring(array.size(s.prices))
+          , style     = s.isHigh ? label.style_label_down : label.style_label_up
+          , color     = color.new(c, 100)
+          , textcolor = c
+          , size      = lblSize)
+
+// A new point was confirmed (index k): extend the live sequence whose head it
+// links to, or start a new sequence when the chain is long enough.
+onPoint(Engine st, int k) =>
+    bool isHigh = array.get(st.pHigh, k)
+    if isHigh ? wantHighs : wantLows
+        [chain, txts] = chainFrom(st, k)
+        int n = array.size(chain)
+        if n >= 2
+            int prevId = array.get(st.pId, array.get(chain, 1))
+            Seq ex = na
+            for s in st.seqs
+                if not s.run and s.isHigh == isHigh and s.headId == prevId
+                    ex := s
+            float price = array.get(st.pPrice, k)
+            int   bar   = array.get(st.pBar, k)
+            if not na(ex)
+                pushPoint(ex, price, bar)
+                ex.headId := array.get(st.pId, k)
+                ex.tests  := array.get(txts, 0) + "\n" + ex.tests
+                if not na(ex.lbl)
+                    label.set_tooltip(ex.lbl, seqTip(ex))
+                st.evNew := true
+                if dynAlerts and alNew
+                    addMsg(st, "LRL " + (isHigh ? "highs" : "lows") + " extended to " + str.tostring(array.size(ex.prices)) + " at " + fmtPx(price))
+            else if n >= minCount
+                Seq s = Seq.new(isHigh = isHigh, headId = array.get(st.pId, k), prices = array.new<float>(), bars = array.new<int>(), taken = array.new<bool>(), links = array.new<line>(), levels = array.new<line>())
+                for i = n - 1 to 0
+                    int idx = array.get(chain, i)
+                    pushPoint(s, array.get(st.pPrice, idx), array.get(st.pBar, idx))
+                for t in txts
+                    s.tests := appendName(s.tests, t, "\n")
+                if not na(s.lbl)
+                    label.set_tooltip(s.lbl, seqTip(s))
+                array.push(st.seqs, s)
+                if array.size(st.seqs) > maxSeqs
+                    int drop = 0
+                    for i = 0 to array.size(st.seqs) - 1
+                        if array.get(st.seqs, i).run
+                            drop := i
+                            break
+                    deleteSeq(array.remove(st.seqs, drop))
+                st.evNew := true
+                if dynAlerts and alNew
+                    addMsg(st, "new LRL " + (isHigh ? "highs" : "lows") + " x" + str.tostring(n) + " " + fmtPx(array.get(st.pPrice, array.get(chain, n - 1))) + " → " + fmtPx(price))
+
+// Per bar: mark levels taken, fade sequences whose furthest level is taken.
+updateSeqs(Engine st) =>
+    int n = array.size(st.seqs)
+    if n > 0
+        for si = n - 1 to 0
+            Seq s = array.get(st.seqs, si)
+            if not s.run
+                color c = seqCol(s)
+                for i = 0 to array.size(s.prices) - 1
+                    if not array.get(s.taken, i)
+                        float p = array.get(s.prices, i)
+                        bool crossed = s.isHigh ? (takeWick ? high > p : close > p) : (takeWick ? low < p : close < p)
+                        if crossed
+                            array.set(s.taken, i, true)
+                            line ln = array.get(s.levels, i)
+                            if not na(ln)
+                                line.set_extend(ln, extend.none)
+                                line.set_x2(ln, bar_index)
+                                line.set_style(ln, line.style_dotted)
+                            st.evTaken := true
+                            if dynAlerts and alTaken
+                                addMsg(st, "LRL " + (s.isHigh ? "high " : "low ") + fmtPx(p) + " taken")
+                // Index 0 is the furthest swing: once it is taken, all are.
+                if array.get(s.taken, 0)
+                    s.run    := true
+                    st.evRun := true
+                    if dynAlerts and alRun
+                        addMsg(st, "LRL " + (s.isHigh ? "highs" : "lows") + " run through " + fmtPx(array.get(s.prices, 0)))
+                    if keepRun
+                        for ln in s.links
+                            line.set_color(ln, color.new(c, runTransp))
+                        for ln in s.levels
+                            if not na(ln)
+                                line.set_color(ln, color.new(c, math.max(runTransp, lvlTransp)))
+                        if not na(s.lbl)
+                            label.set_textcolor(s.lbl, color.new(c, runTransp))
+                            label.set_tooltip(s.lbl, seqTip(s))
+                    else
+                        array.remove(st.seqs, si)
+                        deleteSeq(s)
+
+// ============================================================================
+// STRUCTURE ENGINE
+// ============================================================================
+
+newEngine(bool on) =>
+    Engine.new(on = on, pPrice = array.new<float>(), pBar = array.new<int>(), pHigh = array.new<bool>(), pId = array.new<int>(), seqs = array.new<Seq>())
+
+// A structure point is confirmed: record it and evaluate its chain.
+addPoint(Engine st, bool isHigh, float price, int bar) =>
+    array.push(st.pPrice, price)
+    array.push(st.pBar, bar)
+    array.push(st.pHigh, isHigh)
+    array.push(st.pId, st.nextId)
+    st.nextId := st.nextId + 1
+    if array.size(st.pPrice) > maxPts
+        array.shift(st.pPrice)
+        array.shift(st.pBar)
+        array.shift(st.pHigh)
+        array.shift(st.pId)
+    onPoint(st, array.size(st.pPrice) - 1)
+
+// Run MSM V9's point-producing state machine on one completed candle whose last
+// chart bar is endBar. Extremes are scanned over chart bars, exactly like MSM's
+// findLowestBetween / findHighestBetween (which exclude the valid level's own bar).
+closeCandle(Engine st, int endBar) =>
+    float o = st.cO
+    float h = st.cH
+    float l = st.cL
+    float c = st.cC
+
+    bool bearBreakdown = c < o and c < st.pL      // false while pL is na
+    bool bullBreakout  = c > o and c > st.pH
+
+    if not st.ready
+        // Initialisation: first bearish breakdown -> highest high in history.
+        if bearBreakdown
+            [hp, hb] = highestIn(0, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.ready    := true
+                st.lookLow  := true
+                addPoint(st, true, hp, hb)
+    else if st.lookLow
+        // Bullish BOS (close above the valid high) or a bullish breakout candle
+        // confirms the low of the pullback.
+        if (not na(st.vHigh) and not na(st.vLow) and c > st.vHigh) or bullBreakout
+            [lp, lb] = lowestIn(st.vHighBar + 1, endBar)
+            if not na(lp)
+                st.vLow     := lp
+                st.vLowBar  := lb
+                st.lookLow  := false
+                st.lookHigh := true
+                addPoint(st, false, lp, lb)
+    else if st.lookHigh
+        if (not na(st.vLow) and not na(st.vHigh) and c < st.vLow) or bearBreakdown
+            [hp, hb] = highestIn(st.vLowBar + 1, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.lookHigh := false
+                st.lookLow  := true
+                addPoint(st, true, hp, hb)
+
+    st.pH := h
+    st.pL := l
+
+// Advance the engine by one chart bar.
+//   newPeriod    = first chart bar of a new structure-TF candle
+//   lastOfPeriod = confirmed last chart bar of the current candle
+processTf(Engine st, bool newPeriod, bool lastOfPeriod) =>
+    st.evNew   := false
+    st.evTaken := false
+    st.evRun   := false
+    st.msg     := ""
+    if st.on
+        if newPeriod or na(st.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if st.cOpen
+                closeCandle(st, bar_index - 1)
+            st.cO     := open
+            st.cH     := high
+            st.cL     := low
+            st.cC     := close
+            st.cStart := bar_index
+            st.cOpen  := true
+        else if st.cOpen
+            st.cH := math.max(st.cH, high)
+            st.cL := math.min(st.cL, low)
+            st.cC := close
+        if st.cOpen and lastOfPeriod
+            closeCandle(st, bar_index)
+            st.cOpen := false
+        updateSeqs(st)
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+var Engine eng = newEngine(tfOk)
+
+newP  = timeframe.change(tfRes)
+tcP   = time_close(tfRes)
+lastP = barstate.isconfirmed and not na(tcP) and time_close >= tcP
+
+processTf(eng, newP, lastP)
+
+var table info = table.new(position.top_right, 1, 1)
+if barstate.islast and not tfOk
+    table.cell(info, 0, 0, "Structure timeframe " + tfRes + " is below the chart timeframe — nothing drawn", text_color = color.gray, text_size = size.small)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(eng.evNew,   "LRL Sequence New / Extended", "Low resistance liquidity sequence formed or extended on {{ticker}}")
+alertcondition(eng.evTaken, "LRL Level Taken",             "A low resistance liquidity level was taken on {{ticker}}")
+alertcondition(eng.evRun,   "LRL Sequence Run",            "A low resistance liquidity sequence was fully run on {{ticker}}")
+
+if dynAlerts and eng.msg != ""
+    alert(syminfo.ticker + ": " + eng.msg, alert.freq_once_per_bar_close)
