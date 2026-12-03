@@ -1,0 +1,462 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("Low Resistance Liquidity V2 [SB]", "LRL V2 [SB]", overlay = true
+  , max_bars_back    = 5000
+  , max_lines_count  = 500
+  , max_labels_count = 500)
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+//
+// Low resistance liquidity (ICT) from candle swing points: a consolidation in
+// which several consecutive swing highs (or lows) are still intact and close
+// together, so a move through them meets little resistance.
+//
+// Candle swing point (CSP), as in Candlestick Swing Points [SB]:
+//   high: the middle of three candles has a high above both neighbours; with
+//         "Allow Equal" a flat top of 2+ equal highs bounded by lower highs on
+//         both sides also counts (lows mirrored).
+//   Confirmed when the third (right) candle closes.
+//
+// LRL highs: a run of at least N (default 3) CONSECUTIVE CSP highs where
+//   - none has been crossed: no price has traded above any of them since it
+//     formed (so each high is at or below the one before it), and
+//   - every high but the last has been retraced at least 50%: for each pair of
+//     neighbours P (older) and H (newer), with L = the lowest low between them,
+//     H >= L + 50% x (P - L).
+// Lows mirrored (no trade below any low; each next low retraces >= 50% of the
+// rally from the previous low to the highest high between them).
+//
+// Runs are built incrementally and never repaint: each new CSP high either
+// extends the current run (passes both tests) or starts a new run. A trade
+// above the newest high of the run ends the run (nothing older can be intact
+// with a newer one crossed, as older highs are at or above it). Once a run
+// reaches N highs it is drawn — lines joining the highs and an "LRL n" label —
+// and grows while further CSP highs extend it.
+//
+// Each high also gets a level line extending right until taken (wick or close,
+// for drawing only; run building always uses wicks). The sequence fades once
+// its furthest (first) level is taken.
+//
+// Candles of the CSP timeframe are aggregated locally from chart bars, closing
+// on their confirmed last chart bar (falling back to the first bar of the next
+// period); swing points land on the exact chart bar of the high / low.
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+grpStr = "Swings"
+cspTf      = input.timeframe("", "CSP Timeframe", group = grpStr, tooltip = "Timeframe the candle swing points are found on. Blank = chart timeframe. Must be the chart timeframe or higher.")
+sideIn     = input.string("Both", "Side", options = ["Both", "Highs Only", "Lows Only"], group = grpStr)
+allowEqual = input.bool(true, "Allow Equal Highs / Lows", group = grpStr, tooltip = "Count 2+ consecutive equal highs bounded by lower highs as a CSP high (lows mirrored), like Candlestick Swing Points.")
+minCount   = input.int(3, "Min CSPs In Sequence", minval = 2, maxval = 20, group = grpStr)
+minRetrace = input.float(50.0, "Min Retracement %", minval = 0, maxval = 100, step = 5, group = grpStr, tooltip = "Each newer high must retrace at least this % of the drop from the previous high to the lowest low between them (lows mirrored).")
+
+grpLvl = "Levels"
+showLevels = input.bool(true, "Show Level Lines", group = grpLvl, tooltip = "A line from each swing in a sequence extending right until price trades through it.")
+takenOn    = input.string("Wick", "Level Taken When", options = ["Wick", "Close"], group = grpLvl, tooltip = "Only affects how drawn levels end. Building a run always requires no wick beyond its highs / lows.")
+keepRun    = input.bool(true, "Keep Run Sequences", group = grpLvl, tooltip = "Keep sequences whose levels have all been taken, faded. If off they are deleted.")
+maxSeqs    = input.int(30, "Max Sequences", minval = 1, maxval = 100, group = grpLvl, tooltip = "Oldest run sequence is removed first, otherwise the oldest sequence.")
+
+grpSty = "Style"
+hiCol      = input.color(#f23645, "Highs", inline = "c", group = grpSty)
+loCol      = input.color(#089981, "Lows",  inline = "c", group = grpSty)
+linkWidth  = input.int(2, "Link Width", minval = 1, maxval = 5, group = grpSty)
+lvlWidth   = input.int(1, "Level Width", minval = 1, maxval = 5, group = grpSty)
+lvlTransp  = input.int(40, "Level Transparency", minval = 0, maxval = 100, group = grpSty)
+runTransp  = input.int(75, "Run Sequence Transparency", minval = 0, maxval = 100, group = grpSty)
+showLabel  = input.bool(true, "Show Label", group = grpSty, tooltip = "\"LRL n\" at the newest swing of each sequence. Hover for the prices and retracements.")
+labelSize  = input.string("small", "Label Size", options = ["tiny", "small", "normal"], group = grpSty)
+
+grpAlert = "Alerts"
+dynAlerts = input.bool(true, "Send Dynamic Alerts", group = grpAlert, tooltip = "Fire alert() messages with prices. Requires an alert created with 'Any alert() function call'. The static alert conditions work regardless.")
+alNew     = input.bool(true, "New / Extended", inline = "al", group = grpAlert)
+alTaken   = input.bool(true, "Level Taken",    inline = "al", group = grpAlert)
+alRun     = input.bool(true, "Sequence Run",   inline = "al", group = grpAlert)
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+// One drawn LRL sequence; arrays are oldest (furthest from price) first.
+type Seq
+    bool         isHigh
+    array<float> prices
+    array<int>   bars
+    array<bool>  taken
+    array<line>  links
+    array<line>  levels
+    label        lbl     = na
+    string       tests   = ""           // retracement text for the tooltip
+    bool         run     = false
+
+// The current run of consecutive, intact CSPs on one side; oldest first.
+type Run
+    bool          isHigh
+    array<float>  prices
+    array<int>    bars
+    array<string> tests                 // one per link, older → newer
+    Seq           seq = na              // drawn once the run reaches minCount
+
+// Candle aggregation, CSP candle history, runs, sequences.
+type State
+    bool          on
+    // developing candle
+    float         cH     = na
+    float         cL     = na
+    int           cStart = na
+    bool          cOpen  = false
+    // completed candles, index 0 = newest
+    array<float>  hH
+    array<float>  lH
+    array<int>    sH
+    array<int>    eH
+    Run           runHi
+    Run           runLo
+    array<Seq>    seqs
+    // per-bar events
+    bool          evNew   = false
+    bool          evTaken = false
+    bool          evRun   = false
+    string        msg     = ""
+
+// ============================================================================
+// CONSTANTS
+// ============================================================================
+
+MAX_BACK  = 4999                  // deepest history offset any scan uses
+HIST_LEN  = 100                   // candles kept (bounds equal-high runs)
+retrFrac  = minRetrace / 100
+wantHighs = sideIn != "Lows Only"
+wantLows  = sideIn != "Highs Only"
+takeWick  = takenOn == "Wick"
+lblSize   = labelSize == "normal" ? size.normal : labelSize == "small" ? size.small : size.tiny
+
+// Kept inline so it stays "simple string" for timeframe.change() / time_close().
+tfRes    = cspTf == "" ? timeframe.period : cspTf
+chartSec = timeframe.in_seconds(timeframe.period)
+tfOk     = timeframe.in_seconds(tfRes) >= chartSec
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+appendName(string list, string nm, string sep) =>
+    list == "" ? nm : list + sep + nm
+
+fmtPx(float p) =>
+    str.tostring(p, format.mintick)
+
+// Highest high over chart bars [fromBar, toBar]; ties go to the most recent bar.
+highestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float h = high[bar_index - b]
+            if na(best) or h > best
+                best    := h
+                bestBar := b
+    [best, bestBar]
+
+lowestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float l = low[bar_index - b]
+            if na(best) or l < best
+                best    := l
+                bestBar := b
+    [best, bestBar]
+
+// ============================================================================
+// SEQUENCES (drawing + lifecycle)
+// ============================================================================
+
+seqCol(Seq s) =>
+    s.isHigh ? hiCol : loCol
+
+addMsg(State st, string s) =>
+    st.msg := appendName(st.msg, s, "; ")
+
+seqTip(Seq s) =>
+    string t = "Low resistance " + (s.isHigh ? "highs" : "lows") + " (" + str.tostring(array.size(s.prices)) + " CSPs)"
+    for i = 0 to array.size(s.prices) - 1
+        t += "\n" + fmtPx(array.get(s.prices, i)) + (array.get(s.taken, i) ? "  (taken)" : "")
+    t + "\n\nRetracements (older → newer):\n" + s.tests
+
+deleteSeq(Seq s) =>
+    for ln in s.links
+        line.delete(ln)
+    for ln in s.levels
+        line.delete(ln)
+    label.delete(s.lbl)
+
+// Add a swing to the newest end of a sequence: link from the previous swing,
+// level line, label moved to the new swing.
+pushPoint(Seq s, float price, int bar) =>
+    color c = seqCol(s)
+    int n = array.size(s.prices)
+    if n > 0
+        array.push(s.links, line.new(array.get(s.bars, n - 1), array.get(s.prices, n - 1), bar, price, color = c, width = linkWidth))
+    if showLevels
+        array.push(s.levels, line.new(bar, price, bar_index, price, color = color.new(c, lvlTransp), width = lvlWidth, extend = extend.right))
+    else
+        array.push(s.levels, line(na))
+    array.push(s.prices, price)
+    array.push(s.bars, bar)
+    array.push(s.taken, false)
+    if showLabel
+        label.delete(s.lbl)
+        s.lbl := label.new(bar, price, "LRL " + str.tostring(array.size(s.prices))
+          , style     = s.isHigh ? label.style_label_down : label.style_label_up
+          , color     = color.new(c, 100)
+          , textcolor = c
+          , size      = lblSize)
+
+// Per bar: mark levels taken, fade sequences whose furthest level is taken.
+updateSeqs(State st) =>
+    int n = array.size(st.seqs)
+    if n > 0
+        for si = n - 1 to 0
+            Seq s = array.get(st.seqs, si)
+            if not s.run
+                color c = seqCol(s)
+                for i = 0 to array.size(s.prices) - 1
+                    if not array.get(s.taken, i)
+                        float p = array.get(s.prices, i)
+                        bool crossed = s.isHigh ? (takeWick ? high > p : close > p) : (takeWick ? low < p : close < p)
+                        if crossed
+                            array.set(s.taken, i, true)
+                            line ln = array.get(s.levels, i)
+                            if not na(ln)
+                                line.set_extend(ln, extend.none)
+                                line.set_x2(ln, bar_index)
+                                line.set_style(ln, line.style_dotted)
+                            st.evTaken := true
+                            if dynAlerts and alTaken
+                                addMsg(st, "LRL " + (s.isHigh ? "high " : "low ") + fmtPx(p) + " taken")
+                // Index 0 is the furthest swing: once it is taken, all are.
+                if array.get(s.taken, 0)
+                    s.run    := true
+                    st.evRun := true
+                    if dynAlerts and alRun
+                        addMsg(st, "LRL " + (s.isHigh ? "highs" : "lows") + " run through " + fmtPx(array.get(s.prices, 0)))
+                    if keepRun
+                        for ln in s.links
+                            line.set_color(ln, color.new(c, runTransp))
+                        for ln in s.levels
+                            if not na(ln)
+                                line.set_color(ln, color.new(c, math.max(runTransp, lvlTransp)))
+                        if not na(s.lbl)
+                            label.set_textcolor(s.lbl, color.new(c, runTransp))
+                            label.set_tooltip(s.lbl, seqTip(s))
+                    else
+                        array.remove(st.seqs, si)
+                        deleteSeq(s)
+
+// ============================================================================
+// RUNS
+// ============================================================================
+
+newRun(bool isHigh) =>
+    Run.new(isHigh = isHigh, prices = array.new<float>(), bars = array.new<int>(), tests = array.new<string>())
+
+resetRun(Run r) =>
+    array.clear(r.prices)
+    array.clear(r.bars)
+    array.clear(r.tests)
+    r.seq := na
+
+// Per bar, before new CSPs are added: a trade beyond the run's newest swing
+// ends the run (older swings are at or beyond it, so the newest goes first).
+checkRun(Run r) =>
+    int n = array.size(r.prices)
+    if n > 0
+        float p = array.get(r.prices, n - 1)
+        if r.isHigh ? high > p : low < p
+            resetRun(r)
+
+// A new CSP: extend the run when it retraces enough from the previous swing,
+// otherwise start a new run with it. Draws / extends the sequence.
+addCsp(State st, Run r, float price, int bar) =>
+    bool isHigh = r.isHigh
+    int  n      = array.size(r.prices)
+    bool ok     = false
+    string t    = ""
+    if n > 0
+        float p  = array.get(r.prices, n - 1)
+        int   pb = array.get(r.bars, n - 1)
+        // Extreme between the two swings: lowest low for highs, highest high for lows.
+        [lv, lb] = lowestIn(pb + 1, bar - 1)
+        [hv, hb] = highestIn(pb + 1, bar - 1)
+        float ext   = isHigh ? lv : hv
+        float rng   = isHigh ? p - ext : ext - p
+        if na(ext) or rng <= 0
+            ok := true
+            t  := fmtPx(p) + " → " + fmtPx(price) + ": no " + (isHigh ? "low" : "high") + " between"
+        else
+            float retr = isHigh ? (price - ext) / rng : (ext - price) / rng
+            ok := retr >= retrFrac
+            t  := fmtPx(p) + " → " + fmtPx(price) + ": " + (isHigh ? "low " : "high ") + fmtPx(ext) + ", retraced " + str.tostring(retr * 100, "#.#") + "%"
+    if not ok
+        resetRun(r)
+    array.push(r.prices, price)
+    array.push(r.bars, bar)
+    if ok
+        array.push(r.tests, t)
+
+    int m = array.size(r.prices)
+    if m >= minCount
+        string side = isHigh ? "highs" : "lows"
+        if na(r.seq)
+            // Run just reached the minimum: draw all of it.
+            Seq s = Seq.new(isHigh = isHigh, prices = array.new<float>(), bars = array.new<int>(), taken = array.new<bool>(), links = array.new<line>(), levels = array.new<line>())
+            for i = 0 to m - 1
+                pushPoint(s, array.get(r.prices, i), array.get(r.bars, i))
+            for tt in r.tests
+                s.tests := appendName(s.tests, tt, "\n")
+            r.seq := s
+            array.push(st.seqs, s)
+            if array.size(st.seqs) > maxSeqs
+                int drop = 0
+                for i = 0 to array.size(st.seqs) - 1
+                    if array.get(st.seqs, i).run
+                        drop := i
+                        break
+                deleteSeq(array.remove(st.seqs, drop))
+            if dynAlerts and alNew
+                addMsg(st, "new LRL " + side + " x" + str.tostring(m) + " " + fmtPx(array.get(r.prices, 0)) + " → " + fmtPx(price))
+        if m > minCount
+            // Run already drawn: add the new swing.
+            Seq s = r.seq
+            pushPoint(s, price, bar)
+            s.tests := appendName(s.tests, t, "\n")
+            if dynAlerts and alNew
+                addMsg(st, "LRL " + side + " extended to " + str.tostring(m) + " at " + fmtPx(price))
+        if not na(r.seq.lbl)
+            label.set_tooltip(r.seq.lbl, seqTip(r.seq))
+        st.evNew := true
+
+// ============================================================================
+// CANDLES & CSP DETECTION
+// ============================================================================
+
+newState(bool on) =>
+    State.new(on = on, hH = array.new<float>(), lH = array.new<float>(), sH = array.new<int>(), eH = array.new<int>(),
+      runHi = newRun(true), runLo = newRun(false), seqs = array.new<Seq>())
+
+// CSP whose right candle is index 0 in `a` (candle highs, or negated lows so the
+// same test finds lows). Returns the candle index of the swing (the first
+// candle of an equal run) or -1.
+cspIndex(array<float> a) =>
+    int res = -1
+    int n   = array.size(a)
+    if n >= 3
+        float v = array.get(a, 1)
+        if v > array.get(a, 0)
+            if v > array.get(a, 2)
+                res := 1
+            else if allowEqual and array.get(a, 2) == v
+                // Walk back over the equal run (no `and`: Pine evaluates both sides).
+                int  k    = 2
+                bool more = true
+                while more
+                    more := false
+                    if k + 1 < n
+                        if array.get(a, k + 1) == v
+                            k    += 1
+                            more := true
+                if k + 1 < n
+                    if array.get(a, k + 1) < v
+                        res := k
+    res
+
+// A candle closed on endBar: push it, then look for a CSP high / low.
+closeCandle(State st, int endBar) =>
+    array.unshift(st.hH, st.cH)
+    array.unshift(st.lH, st.cL)
+    array.unshift(st.sH, st.cStart)
+    array.unshift(st.eH, endBar)
+    if array.size(st.hH) > HIST_LEN
+        array.pop(st.hH)
+        array.pop(st.lH)
+        array.pop(st.sH)
+        array.pop(st.eH)
+
+    if wantHighs
+        int k = cspIndex(st.hH)
+        if k >= 0
+            [hp, hb] = highestIn(array.get(st.sH, k), array.get(st.eH, k))
+            if not na(hp)
+                addCsp(st, st.runHi, hp, hb)
+    if wantLows
+        array<float> negL = array.new<float>()
+        for v in st.lH
+            array.push(negL, -v)
+        int k = cspIndex(negL)
+        if k >= 0
+            [lp, lb] = lowestIn(array.get(st.sH, k), array.get(st.eH, k))
+            if not na(lp)
+                addCsp(st, st.runLo, lp, lb)
+
+// Advance by one chart bar.
+//   newPeriod    = first chart bar of a new CSP-timeframe candle
+//   lastOfPeriod = confirmed last chart bar of the current candle
+processBar(State st, bool newPeriod, bool lastOfPeriod) =>
+    st.evNew   := false
+    st.evTaken := false
+    st.evRun   := false
+    st.msg     := ""
+    if st.on
+        updateSeqs(st)
+        checkRun(st.runHi)
+        checkRun(st.runLo)
+        if newPeriod or na(st.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if st.cOpen
+                closeCandle(st, bar_index - 1)
+            st.cH     := high
+            st.cL     := low
+            st.cStart := bar_index
+            st.cOpen  := true
+        else if st.cOpen
+            st.cH := math.max(st.cH, high)
+            st.cL := math.min(st.cL, low)
+        if st.cOpen and lastOfPeriod
+            closeCandle(st, bar_index)
+            st.cOpen := false
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+var State lrl = newState(tfOk)
+
+newP  = timeframe.change(tfRes)
+tcP   = time_close(tfRes)
+lastP = barstate.isconfirmed and not na(tcP) and time_close >= tcP
+
+processBar(lrl, newP, lastP)
+
+var table info = table.new(position.top_right, 1, 1)
+if barstate.islast and not tfOk
+    table.cell(info, 0, 0, "CSP timeframe " + tfRes + " is below the chart timeframe — nothing drawn", text_color = color.gray, text_size = size.small)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(lrl.evNew,   "LRL Sequence New / Extended", "Low resistance liquidity sequence formed or extended on {{ticker}}")
+alertcondition(lrl.evTaken, "LRL Level Taken",             "A low resistance liquidity level was taken on {{ticker}}")
+alertcondition(lrl.evRun,   "LRL Sequence Run",            "A low resistance liquidity sequence was fully run on {{ticker}}")
+
+if dynAlerts and lrl.msg != ""
+    alert(syminfo.ticker + ": " + lrl.msg, alert.freq_once_per_bar_close)
