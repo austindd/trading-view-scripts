@@ -160,6 +160,9 @@ l4Tf = input.timeframe("5", "", inline = "l4", group = grpLtf)
 containMode = input.string("Any", "LTF FVG Must Also Be", options = ["Any", "Overlap", "Fully Inside", "Midpoint Inside"], group = grpLtf, tooltip = "The IFVG's tip (lowest low for bullish / highest high for bearish, from candle 1 of the LTF pattern through the inverting candle) must always sit within the HTF FVG. This adds an optional extra rule for the LTF FVG itself.\nAny: no extra rule.\nOverlap: the two ranges intersect.\nFully Inside: the LTF FVG is entirely within the HTF FVG.\nMidpoint Inside: the LTF FVG's midpoint is within the HTF FVG.")
 freshExt    = input.bool(true, "Tip Must Be Fresh Extreme", group = grpLtf, tooltip = "A bullish IFVG only counts if its tip is the lowest low printed since the HTF FVG was confirmed (bearish: the highest high). Rejects IFVGs that are reactions to an earlier, deeper incursion into the HTF FVG.")
 ltfMinAtr   = input.float(0.0, "Min Gap Size (ATR multiple)", minval = 0, step = 0.05, group = grpLtf, tooltip = "Ignore LTF gaps smaller than chart ATR * this value (as in V2). 0 disables the filter.")
+ltfMinHOn   = input.bool(false, "Min IFVG Range", inline = "lmh", group = grpLtf, tooltip = "Ignore inversions whose whole IFVG process covered less than this: highest high minus lowest low of every LTF candle from candle 1 of the FVG (the leg in) through the candle that closed through it (the leg out). Checked at inversion. Ticks = multiples of the symbol's minimum tick; Percent = percent of the range's midpoint price. Independent of the gap-size ATR filter above.")
+ltfMinHVal  = input.float(10, "", minval = 0, step = 1, inline = "lmh", group = grpLtf)
+ltfMinHUnit = input.string("Ticks", "", options = ["Ticks", "Price", "Percent"], inline = "lmh", group = grpLtf)
 ltfMaxBars  = input.int(6, "Max Candles To Form IFVG", minval = 4, maxval = 500, group = grpLtf, tooltip = "Maximum number of LTF candles from candle 1 of the FVG through the candle that closes through it, inclusive. The 3-candle FVG plus the inverting candle is the minimum (4). A gap that has not been closed through within this many candles is dropped.")
 ltfMaxCands = input.int(50, "Max Tracked FVGs Per Timeframe", minval = 1, maxval = 200, group = grpLtf)
 
@@ -248,6 +251,8 @@ type Fvg
     int   leftBar                 // HTF: gap-forming structure point bar (box left edge); LTF: first chart bar of candle 3
     int   createdBar              // chart bar the gap was confirmed on
     float tip     = na            // LTF only: highest high (bull gap) / lowest low (bear gap) since candle 1
+    float rngHi   = na            // LTF only: highest high since candle 1 (IFVG range)
+    float rngLo   = na            // LTF only: lowest low since candle 1
     float ext     = na            // HTF only: lowest low (bull gap) / highest high (bear gap) since confirmation
     int   age     = 0             // LTF only: own-timeframe candles completed after candle 3
     bool  touched = false
@@ -311,6 +316,14 @@ type TfState
 MAX_BACK   = 4999                 // deepest history offset any scan uses
 atrVal     = nz(ta.atr(atrLen))
 ltfMinGap  = ltfMinAtr * atrVal
+
+// Optional minimum IFVG range (V4): hi / lo = highest high / lowest low from
+// candle 1 of the LTF FVG through the inverting candle.
+ltfMinRange(float hi, float lo) =>
+    ltfMinHUnit == "Ticks" ? ltfMinHVal * syminfo.mintick : ltfMinHUnit == "Percent" ? ltfMinHVal / 100 * math.avg(hi, lo) : ltfMinHVal
+
+ltfRangeOk(float hi, float lo) =>
+    not ltfMinHOn or hi - lo >= ltfMinRange(hi, lo)
 drawSigBox = markerStyle != "Dot"
 dotSz      = dotSize == "Tiny" ? size.tiny : dotSize == "Small" ? size.small : size.normal
 drawSigDot = markerStyle != "Candle Box"
@@ -544,7 +557,9 @@ ltfPushCandle(TfState st, float h, float l, int endBar) =>
                       c1Start    = array.get(st.c3S, 0),
                       leftBar    = array.get(st.c3S, 2),
                       createdBar = endBar,
-                      tip        = bullGap ? math.max(h1, array.get(st.c3H, 1), h3) : math.min(lo1, array.get(st.c3L, 1), lo3))
+                      tip        = bullGap ? math.max(h1, array.get(st.c3H, 1), h3) : math.min(lo1, array.get(st.c3L, 1), lo3),
+                      rngHi      = math.max(h1, array.get(st.c3H, 1), h3),
+                      rngLo      = math.min(lo1, array.get(st.c3L, 1), lo3))
                     if array.size(st.fvgs) >= ltfMaxCands
                         array.shift(st.fvgs)
                     array.push(st.fvgs, f)
@@ -1028,14 +1043,14 @@ roomFor1R(Fvg f, bool bullSig, float cClose) =>
       or opposingIn(s4, bullSig, lo, hi) or opposingIn(s5, bullSig, lo, hi) or opposingIn(s6, bullSig, lo, hi))
 
 // Tooltip text for one LTF timeframe and direction, or "" when nothing
-// qualifies. Candidates failing the 1:1 filter are discarded first, so each
-// reported match belongs to a candidate with room for 1R.
+// qualifies. Candidates failing the minimum IFVG range or the 1:1 filter are
+// discarded first, so each reported match belongs to a candidate that passed.
 signalText(TfState st, array<Fvg> cands, bool bullSig, float cClose) =>
     string out = ""
     if array.size(cands) > 0
         array<Fvg> ok = array.new<Fvg>()
         for f in cands
-            if not oppFilter or roomFor1R(f, bullSig, cClose)
+            if ltfRangeOk(f.rngHi, f.rngLo) and (not oppFilter or roomFor1R(f, bullSig, cClose))
                 array.push(ok, f)
         if array.size(ok) > 0
             string htfNames = htfMatchNames(ok, bullSig, st.sec)
@@ -1063,11 +1078,28 @@ rejectOne(TfState h, Fvg f, bool bullSig, int ltfSec) =>
                         out := addUnique(out, tfName(h.name) + " " + r)
     out
 
+// Does LTF gap f touch (overlap, or have its tip inside) any same-direction
+// unbroken HTF FVG of timeframe h?
+touchesHtf(TfState h, Fvg f, bool bullSig, int ltfSec) =>
+    bool hit = false
+    if h.on and ltfSec < h.sec
+        for z in h.fvgs
+            if z.bull == bullSig and not z.broken
+                if (f.bottom < z.top and f.top > z.bottom) or (f.tip <= z.top and f.tip >= z.bottom)
+                    hit := true
+                    break
+    hit
+
 // Tooltip for an inversion that did not signal, "" when it touched no HTF FVG.
 rejectText(TfState st, array<Fvg> cands, bool bullSig, float cClose) =>
     string out = ""
     for f in cands
         string r = ""
+        if not ltfRangeOk(f.rngHi, f.rngLo)
+            bool near = touchesHtf(s1, f, bullSig, st.sec) or touchesHtf(s2, f, bullSig, st.sec) or touchesHtf(s3, f, bullSig, st.sec)
+                 or touchesHtf(s4, f, bullSig, st.sec) or touchesHtf(s5, f, bullSig, st.sec) or touchesHtf(s6, f, bullSig, st.sec)
+            if near
+                r := "IFVG range " + str.tostring(f.rngHi - f.rngLo, format.mintick) + " < min " + str.tostring(ltfMinRange(f.rngHi, f.rngLo), format.mintick)
         r := appendName(r, rejectOne(s1, f, bullSig, st.sec), "\n")
         r := appendName(r, rejectOne(s2, f, bullSig, st.sec), "\n")
         r := appendName(r, rejectOne(s3, f, bullSig, st.sec), "\n")
@@ -1131,7 +1163,9 @@ ltfCandleClosed(TfState st, int endBar, int cStart, float cHigh, float cLow, flo
         for i = array.size(st.fvgs) - 1 to 0
             Fvg f = array.get(st.fvgs, i)
             f.age := f.age + 1
-            f.tip := f.bull ? math.max(f.tip, cHigh) : math.min(f.tip, cLow)
+            f.tip   := f.bull ? math.max(f.tip, cHigh) : math.min(f.tip, cLow)
+            f.rngHi := math.max(f.rngHi, cHigh)
+            f.rngLo := math.min(f.rngLo, cLow)
             // Inversion needs the LTF candle to CLOSE beyond the gap's far
             // edge; a wick through it does not count.
             bool inverted = f.bull ? cClose < f.bottom : cClose > f.top
