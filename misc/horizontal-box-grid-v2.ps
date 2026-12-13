@@ -38,8 +38,8 @@ borderWidth  = input.int(1, "Border Width", minval=1, maxval=4, group=grpGlobal)
 matchMode    = input.string("Exchange + Ticker", "Ticker Matching", options=["Exchange + Ticker", "Ticker Only"], group=grpGlobal, tooltip="Exchange + Ticker: the slot's symbol must match the chart exactly (e.g. NASDAQ:AAPL).\nTicker Only: ignore the exchange, so NASDAQ:AAPL also matches BATS:AAPL.")
 
 tipSym    = "Ticker this slot applies to. Leave empty to disable the slot."
-tipAnchor = "Anchor Time = left edge of the grid. Anchor Price = top of the anchor box."
-tipSize   = "Height = top-to-bottom size of every box.\nInterval = distance between consecutive box tops. Set equal to Height for seamlessly stacked boxes, larger to add gaps."
+tipAnchor = "Anchor Time = left edge of the grid. Anchor Price = center line of the anchor box."
+tipSize   = "Height = top-to-bottom size of every box, split evenly around its center line.\nInterval = distance between consecutive box center lines. Set equal to Height for seamlessly stacked boxes, larger to add gaps."
 defTime   = timestamp("01 Jan 2018 00:00 +0000")
 defFill   = color.new(color.blue, 85)
 defBorder = color.blue
@@ -48,7 +48,7 @@ var GridSlot s1 = GridSlot.new(
   input.bool(true, "", inline="s1a", group="Ticker 1"),
   input.symbol("COMEX_MINI:MGC1!", "Ticker", inline="s1a", group="Ticker 1", tooltip=tipSym),
   input.time(defTime, "Anchor Time", inline="s1b", group="Ticker 1"),
-  input.price(2802.0, "Anchor Price", inline="s1c", group="Ticker 1", tooltip=tipAnchor),
+  input.price(2800.0, "Anchor Price", inline="s1c", group="Ticker 1", tooltip=tipAnchor),
   input.float(4.0, "Height", minval=0.0001, step=0.01, inline="s1d", group="Ticker 1"),
   input.float(10.0, "Interval", minval=0.0001, step=0.01, inline="s1d", group="Ticker 1", tooltip=tipSize),
   input.color(defFill, "Fill", inline="s1e", group="Ticker 1"),
@@ -58,7 +58,7 @@ var GridSlot s2 = GridSlot.new(
   input.bool(true, "", inline="s2a", group="Ticker 2"),
   input.symbol("CME_MINI:MNQ1!", "Ticker", inline="s2a", group="Ticker 2", tooltip=tipSym),
   input.time(defTime, "Anchor Time", inline="s2b", group="Ticker 2"),
-  input.price(31020.0, "Anchor Price", inline="s2c", group="Ticker 2", tooltip=tipAnchor),
+  input.price(31000.0, "Anchor Price", inline="s2c", group="Ticker 2", tooltip=tipAnchor),
   input.float(40.0, "Height", minval=0.0001, step=0.01, inline="s2d", group="Ticker 2"),
   input.float(100.0, "Interval", minval=0.0001, step=0.01, inline="s2d", group="Ticker 2", tooltip=tipSize),
   input.color(defFill, "Fill", inline="s2e", group="Ticker 2"),
@@ -68,7 +68,7 @@ var GridSlot s3 = GridSlot.new(
   input.bool(true, "", inline="s3a", group="Ticker 3"),
   input.symbol("CBOT_MINI:MYM1!", "Ticker", inline="s3a", group="Ticker 3", tooltip=tipSym),
   input.time(defTime, "Anchor Time", inline="s3b", group="Ticker 3"),
-  input.price(51520.0, "Anchor Price", inline="s3c", group="Ticker 3", tooltip=tipAnchor),
+  input.price(51500.0, "Anchor Price", inline="s3c", group="Ticker 3", tooltip=tipAnchor),
   input.float(40.0, "Height", minval=0.0001, step=0.01, inline="s3d", group="Ticker 3"),
   input.float(100.0, "Interval", minval=0.0001, step=0.01, inline="s3d", group="Ticker 3", tooltip=tipSize),
   input.color(defFill, "Fill", inline="s3e", group="Ticker 3"),
@@ -78,7 +78,7 @@ var GridSlot s4 = GridSlot.new(
   input.bool(true, "", inline="s4a", group="Ticker 4"),
   input.symbol("CME_MINI:RTY1!", "Ticker", inline="s4a", group="Ticker 4", tooltip=tipSym),
   input.time(defTime, "Anchor Time", inline="s4b", group="Ticker 4"),
-  input.price(2801.0, "Anchor Price", inline="s4c", group="Ticker 4", tooltip=tipAnchor),
+  input.price(2800.0, "Anchor Price", inline="s4c", group="Ticker 4", tooltip=tipAnchor),
   input.float(2.0, "Height", minval=0.0001, step=0.01, inline="s4d", group="Ticker 4"),
   input.float(5.0, "Interval", minval=0.0001, step=0.01, inline="s4d", group="Ticker 4", tooltip=tipSize),
   input.color(defFill, "Fill", inline="s4e", group="Ticker 4"),
@@ -1093,5 +1093,6 @@ if barstate.isfirst
     if not na(active)
         // i = 0 → anchor box, i > 0 → boxes above, i < 0 → boxes below
         for i = -boxesPerSide to boxesPerSide
-            topPrice = active.anchorPrice + i * active.step
-            box.new(active.anchorTime, topPrice, active.anchorTime, topPrice - active.height, border_color=active.borderCol, border_width=borderWidth, bgcolor=active.fillCol, xloc=xloc.bar_time, extend=extend.right)
+            midPrice = active.anchorPrice + i * active.step
+            halfH    = active.height / 2
+            box.new(active.anchorTime, midPrice + halfH, active.anchorTime, midPrice - halfH, border_color=active.borderCol, border_width=borderWidth, bgcolor=active.fillCol, xloc=xloc.bar_time, extend=extend.right)

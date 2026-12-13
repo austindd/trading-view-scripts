@@ -44,8 +44,8 @@ borderWidth  = input.int(1, "Border Width", minval=1, maxval=4, group=grpGlobal)
 matchMode    = input.string("Exchange + Ticker", "Ticker Matching", options=["Exchange + Ticker", "Ticker Only"], group=grpGlobal, tooltip="Exchange + Ticker: the slot's symbol must match the chart exactly (e.g. NASDAQ:AAPL).\nTicker Only: ignore the exchange, so NASDAQ:AAPL also matches BATS:AAPL.")
 
 tipSym    = "Ticker this slot applies to. Leave empty to disable the slot."
-tipAnchor = "Anchor Time = left edge of the grid. Anchor Price = top of the anchor box."
-tipSize   = "Height = top-to-bottom size of every box.\nInterval = distance between consecutive box tops. Set equal to Height for seamlessly stacked boxes, larger to add gaps."
+tipAnchor = "Anchor Time = left edge of the grid. Anchor Price = center line of the anchor box."
+tipSize   = "Height = top-to-bottom size of every box, split evenly around its center line.\nInterval = distance between consecutive box center lines. Set equal to Height for seamlessly stacked boxes, larger to add gaps."
 defTime   = timestamp("01 Jan 2018 00:00 +0000")
 defFill   = color.new(color.blue, 85)
 defBorder = color.blue
@@ -1103,5 +1103,6 @@ if barstate.isfirst and groupOk
     if not na(active)
         // i = 0 → anchor box, i > 0 → boxes above, i < 0 → boxes below
         for i = -boxesPerSide to boxesPerSide
-            topPrice = active.anchorPrice + i * active.step
-            box.new(active.anchorTime, topPrice, active.anchorTime, topPrice - active.height, border_color=active.borderCol, border_width=borderWidth, bgcolor=active.fillCol, xloc=xloc.bar_time, extend=extend.right)
+            midPrice = active.anchorPrice + i * active.step
+            halfH    = active.height / 2
+            box.new(active.anchorTime, midPrice + halfH, active.anchorTime, midPrice - halfH, border_color=active.borderCol, border_width=borderWidth, bgcolor=active.fillCol, xloc=xloc.bar_time, extend=extend.right)
