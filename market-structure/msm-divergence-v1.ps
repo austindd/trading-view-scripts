@@ -1,0 +1,400 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("MSM Divergence V1 [SB]", "MSM Div [SB]", overlay = false, format = format.inherit
+  , max_bars_back    = 5000
+  , max_lines_count  = 500
+  , max_labels_count = 500)
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+//
+// Regular divergences between MSM V9 structure points and an oscillator
+// (RSI, Stochastic %K or CVD — selectable).
+//
+//   Bearish: a confirmed structure high above the previous structure high
+//            (price higher high) while the oscillator made a lower high.
+//   Bullish: a confirmed structure low below the previous structure low
+//            (price lower low) while the oscillator made a higher low.
+//
+// MSM points alternate high / low, so the "previous" high is the structure high
+// before the latest structure low. The oscillator value of a point is either
+// its value on the swing's chart bar, or its extreme over the leg into the
+// swing (previous opposite structure point → swing bar, inclusive).
+//
+// Decided once, when MSM confirms the point, from bars that already closed, so
+// nothing repaints; the divergence is drawn back at the swing bars but only
+// appears on the confirmation bar.
+//
+// Structure engine: the point-producing part of MSM V9's state machine (the
+// Better FVGs V1 engine) run on candles of the structure timeframe, aggregated
+// locally from chart bars. The oscillator is always calculated on chart bars.
+// Points older than 5000 chart bars at confirmation are ignored.
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+grpStr = "Structure"
+structTf = input.timeframe("", "Structure Timeframe", group = grpStr, tooltip = "Timeframe the MSM engine runs on. Blank = chart timeframe. Must be the chart timeframe or higher. The oscillator is always calculated on chart bars.")
+
+grpOsc = "Oscillator"
+oscType  = input.string("RSI", "Oscillator", options = ["RSI", "Stochastic", "CVD"], group = grpOsc)
+oscPoint = input.string("Swing Bar", "Oscillator Value", options = ["Swing Bar", "Leg Extreme"], group = grpOsc, tooltip = "Swing Bar: the oscillator on the chart bar of the structure point.\nLeg Extreme: the highest (for highs) / lowest (for lows) oscillator value over the leg into the point, from the previous opposite structure point to the swing bar.")
+
+rsiSrc = input.source(close, "RSI Source", inline = "rsi", group = grpOsc)
+rsiLen = input.int(14, "Length", minval = 1, inline = "rsi", group = grpOsc)
+
+stK     = input.int(14, "Stoch %K Length", minval = 1, inline = "st1", group = grpOsc)
+stKSm   = input.int(3, "%K Smoothing", minval = 1, inline = "st1", group = grpOsc)
+stD     = input.int(3, "%D Smoothing", minval = 1, inline = "st2", group = grpOsc, tooltip = "Divergences are measured on %K. %D is only plotted.")
+showStD = input.bool(true, "Show %D", inline = "st2", group = grpOsc)
+
+cvdMethod = input.string("Intrabar", "CVD Delta", options = ["Intrabar", "Chart Bar Direction", "Close Location"], group = grpOsc, tooltip = "Intrabar: each lower-timeframe candle's volume counts as buying when it closed up and selling when it closed down; bars with no intrabar data (TradingView limits how far back it goes) fall back to Chart Bar Direction.\nChart Bar Direction: the whole bar's volume, signed by close vs open.\nClose Location: volume × ((close − low) − (high − close)) / (high − low).")
+cvdTf     = input.timeframe("1", "CVD Intrabar Timeframe", group = grpOsc, tooltip = "Used by the Intrabar method. Must be below the chart timeframe, otherwise the chart timeframe is used.")
+
+grpSty = "Style"
+showOscLines   = input.bool(true, "Lines On Oscillator", group = grpSty)
+showPriceLines = input.bool(true, "Lines On Price Chart", group = grpSty)
+showLabels     = input.bool(true, "Labels", group = grpSty)
+bearCol        = input.color(color.red,   "Bearish", inline = "c", group = grpSty)
+bullCol        = input.color(color.green, "Bullish", inline = "c", group = grpSty)
+oscCol         = input.color(color.new(#7E57C2, 0), "Oscillator", inline = "o", group = grpSty)
+dCol           = input.color(color.new(color.orange, 0), "%D", inline = "o", group = grpSty)
+lineWidth      = input.int(2, "Line Width", minval = 1, maxval = 5, group = grpSty)
+maxDivs        = input.int(100, "Max Divergences Kept", minval = 1, maxval = 240, group = grpSty, tooltip = "Oldest divergences are deleted beyond this.")
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+// A confirmed structure point and the oscillator value used for it.
+type SwingPt
+    float price
+    int   bar
+    float osc
+    int   oscBar
+
+// One drawn divergence (all optional).
+type Div
+    line  oscLn
+    line  priceLn
+    label oscLb
+    label priceLb
+
+// Candle aggregation + MSM state machine.
+type Engine
+    bool    on
+    // developing candle
+    float   cO       = na
+    float   cH       = na
+    float   cL       = na
+    float   cC       = na
+    int     cStart   = na
+    bool    cOpen    = false
+    // previous completed candle
+    float   pH       = na
+    float   pL       = na
+    // MSM state machine
+    bool    ready    = false
+    bool    lookLow  = false
+    bool    lookHigh = false
+    float   vHigh    = na
+    float   vLow     = na
+    int     vHighBar = na
+    int     vLowBar  = na
+    // latest confirmed points
+    SwingPt lastHigh = na
+    SwingPt lastLow  = na
+    // per-bar events
+    bool    evBear   = false
+    bool    evBull   = false
+    string  evMsg    = ""
+
+// ============================================================================
+// CONSTANTS
+// ============================================================================
+
+MAX_BACK = 4999                   // deepest history offset any scan uses
+OSC_BUF  = 5000                   // oscillator ring buffer size (MAX_BACK + 1)
+
+// Kept inline so it stays "simple string" for timeframe.change() / time_close().
+tfRes    = structTf == "" ? timeframe.period : structTf
+chartSec = timeframe.in_seconds(timeframe.period)
+tfOk     = timeframe.in_seconds(tfRes) >= chartSec
+cvdTfRes = timeframe.in_seconds(cvdTf) < chartSec ? cvdTf : timeframe.period
+
+isRsi   = oscType == "RSI"
+isStoch = oscType == "Stochastic"
+isCvd   = oscType == "CVD"
+
+// ============================================================================
+// OSCILLATORS
+// ============================================================================
+
+rsiVal = ta.rsi(rsiSrc, rsiLen)
+stochK = ta.sma(ta.stoch(close, high, low, stK), stKSm)
+stochD = ta.sma(stochK, stD)
+
+// Signed volume of one candle by its direction (dojis count as 0).
+dirDelta(float o, float c, float v) =>
+    c > o ? v : c < o ? -v : 0.0
+
+[ltfO, ltfC, ltfV] = request.security_lower_tf(syminfo.tickerid, cvdTfRes, [open, close, volume])
+
+barDelta() =>
+    float v = nz(volume)
+    float d = 0.0
+    if cvdMethod == "Close Location"
+        d := high > low ? v * ((close - low) - (high - close)) / (high - low) : 0.0
+    else if cvdMethod == "Intrabar" and array.size(ltfV) > 0
+        for i = 0 to array.size(ltfV) - 1
+            d += dirDelta(array.get(ltfO, i), array.get(ltfC, i), nz(array.get(ltfV, i)))
+    else
+        d := dirDelta(open, close, v)
+    d
+
+cvdVal = ta.cum(barDelta())
+
+osc = isRsi ? rsiVal : isStoch ? stochK : cvdVal
+
+// Oscillator history by chart bar, written at global scope on every bar. The
+// engine reads it from functions that only run on some bars, where `osc[n]`
+// would use the function's own (sparse) history instead of the global series.
+var array<float> oscBuf = array.new<float>(OSC_BUF, na)
+array.set(oscBuf, bar_index % OSC_BUF, osc)
+
+// Oscillator value on chart bar b, na once it has left the buffer.
+oscAt(int b) =>
+    bar_index - b < OSC_BUF and b <= bar_index ? array.get(oscBuf, b % OSC_BUF) : na
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+// Highest high over chart bars [fromBar, toBar]; ties go to the most recent bar
+// (same as MSM's findHighestBetween).
+highestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float h = high[bar_index - b]
+            if na(best) or h > best
+                best    := h
+                bestBar := b
+    [best, bestBar]
+
+lowestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float l = low[bar_index - b]
+            if na(best) or l < best
+                best    := l
+                bestBar := b
+    [best, bestBar]
+
+// Oscillator value of a structure point at swing bar `bar`, whose leg started
+// at `legFrom`. Leg Extreme: highest (high) / lowest (low) value over
+// [legFrom, bar], ties to the most recent bar.
+oscFor(bool isHigh, int bar, int legFrom) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = bar_index - MAX_BACK
+    if bar >= lo
+        if oscPoint == "Swing Bar"
+            best    := oscAt(bar)
+            bestBar := bar
+        else
+            for b = bar to math.max(legFrom, lo)
+                float v = oscAt(b)
+                if not na(v)
+                    if na(best) or (isHigh ? v > best : v < best)
+                        best    := v
+                        bestBar := b
+    [best, bestBar]
+
+fmtOsc(float v) =>
+    isCvd ? str.tostring(v, format.volume) : str.tostring(v, "#.##")
+
+// ============================================================================
+// DRAWING
+// ============================================================================
+
+var array<Div> divs = array.new<Div>()
+
+drawDiv(bool bear, SwingPt p1, SwingPt p2, string tip) =>
+    color col = bear ? bearCol : bullCol
+    Div d = Div.new()
+    if showOscLines
+        d.oscLn := line.new(p1.oscBar, p1.osc, p2.oscBar, p2.osc, color = col, width = lineWidth)
+    if showPriceLines
+        d.priceLn := line.new(p1.bar, p1.price, p2.bar, p2.price, color = col, width = lineWidth, force_overlay = true)
+    if showLabels
+        d.oscLb := label.new(p2.oscBar, p2.osc, bear ? "Bear" : "Bull", color = color.new(col, 20), textcolor = color.white
+          , style = bear ? label.style_label_down : label.style_label_up, size = size.tiny, tooltip = tip)
+        if showPriceLines
+            d.priceLb := label.new(p2.bar, p2.price, "", color = col, style = bear ? label.style_triangledown : label.style_triangleup
+              , yloc = bear ? yloc.abovebar : yloc.belowbar, size = size.tiny, tooltip = tip, force_overlay = true)
+    array.push(divs, d)
+    if array.size(divs) > maxDivs
+        Div old = array.shift(divs)
+        line.delete(old.oscLn)
+        line.delete(old.priceLn)
+        label.delete(old.oscLb)
+        label.delete(old.priceLb)
+
+// ============================================================================
+// STRUCTURE ENGINE
+// ============================================================================
+
+// A structure point is confirmed: compare it with the previous point of the
+// same side. legFrom = bar of the previous opposite structure point.
+addPoint(Engine st, bool isHigh, float price, int bar, int legFrom) =>
+    [ov, ob] = oscFor(isHigh, bar, legFrom)
+    SwingPt pt   = SwingPt.new(price, bar, ov, ob)
+    SwingPt prev = isHigh ? st.lastHigh : st.lastLow
+    if not na(prev) and not na(ov)
+        if not na(prev.osc)
+            bool bear = isHigh and price > prev.price and ov < prev.osc
+            bool bull = not isHigh and price < prev.price and ov > prev.osc
+            if bear or bull
+                string tip = (bear ? "Bearish" : "Bullish") + " divergence (" + oscType + ")"
+                  + "\nPrice: " + str.tostring(prev.price, format.mintick) + " → " + str.tostring(price, format.mintick)
+                  + (bear ? " (higher high)" : " (lower low)")
+                  + "\n" + oscType + ": " + fmtOsc(prev.osc) + " → " + fmtOsc(ov)
+                  + (bear ? " (lower high)" : " (higher low)")
+                  + "\nConfirmed " + str.format_time(time, "yyyy-MM-dd HH:mm", syminfo.timezone)
+                drawDiv(bear, prev, pt, tip)
+                st.evBear := st.evBear or bear
+                st.evBull := st.evBull or bull
+                st.evMsg  := (bear ? "Bearish" : "Bullish") + " MSM divergence (" + oscType + ") on " + syminfo.ticker
+                  + " " + timeframe.period + ": price " + str.tostring(prev.price, format.mintick) + " → " + str.tostring(price, format.mintick)
+                  + ", " + oscType + " " + fmtOsc(prev.osc) + " → " + fmtOsc(ov)
+    if isHigh
+        st.lastHigh := pt
+    else
+        st.lastLow := pt
+
+// Run MSM V9's point-producing state machine on one completed candle whose last
+// chart bar is endBar. Extremes are scanned over chart bars, exactly like MSM's
+// findLowestBetween / findHighestBetween (which exclude the valid level's own bar).
+closeCandle(Engine st, int endBar) =>
+    float o = st.cO
+    float h = st.cH
+    float l = st.cL
+    float c = st.cC
+
+    bool bearBreakdown = c < o and c < st.pL      // false while pL is na
+    bool bullBreakout  = c > o and c > st.pH
+
+    if not st.ready
+        // Initialisation: first bearish breakdown -> highest high in history.
+        if bearBreakdown
+            [hp, hb] = highestIn(0, endBar)
+            if not na(hp)
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.ready    := true
+                st.lookLow  := true
+                addPoint(st, true, hp, hb, hb)
+    else if st.lookLow
+        // Bullish BOS (close above the valid high) or a bullish breakout candle
+        // confirms the low of the pullback.
+        if (not na(st.vHigh) and not na(st.vLow) and c > st.vHigh) or bullBreakout
+            [lp, lb] = lowestIn(st.vHighBar + 1, endBar)
+            if not na(lp)
+                int legFrom = st.vHighBar
+                st.vLow     := lp
+                st.vLowBar  := lb
+                st.lookLow  := false
+                st.lookHigh := true
+                addPoint(st, false, lp, lb, legFrom)
+    else if st.lookHigh
+        if (not na(st.vLow) and not na(st.vHigh) and c < st.vLow) or bearBreakdown
+            [hp, hb] = highestIn(st.vLowBar + 1, endBar)
+            if not na(hp)
+                int legFrom = st.vLowBar
+                st.vHigh    := hp
+                st.vHighBar := hb
+                st.lookHigh := false
+                st.lookLow  := true
+                addPoint(st, true, hp, hb, legFrom)
+
+    st.pH := h
+    st.pL := l
+
+// Advance the engine by one chart bar.
+//   newPeriod    = first chart bar of a new structure-TF candle
+//   lastOfPeriod = confirmed last chart bar of the current candle
+processTf(Engine st, bool newPeriod, bool lastOfPeriod) =>
+    st.evBear := false
+    st.evBull := false
+    st.evMsg  := ""
+    if st.on
+        if newPeriod or na(st.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if st.cOpen
+                closeCandle(st, bar_index - 1)
+            st.cO     := open
+            st.cH     := high
+            st.cL     := low
+            st.cC     := close
+            st.cStart := bar_index
+            st.cOpen  := true
+        else if st.cOpen
+            st.cH := math.max(st.cH, high)
+            st.cL := math.min(st.cL, low)
+            st.cC := close
+        if st.cOpen and lastOfPeriod
+            closeCandle(st, bar_index)
+            st.cOpen := false
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+var Engine eng = Engine.new(on = tfOk)
+
+newP  = timeframe.change(tfRes)
+tcP   = time_close(tfRes)
+lastP = barstate.isconfirmed and not na(tcP) and time_close >= tcP
+
+processTf(eng, newP, lastP)
+
+// ============================================================================
+// PLOTS
+// ============================================================================
+
+plot(osc, "Oscillator", oscCol, 1)
+plot(isStoch and showStD ? stochD : na, "%D", dCol, 1)
+
+lvlCol = color.new(color.gray, 50)
+plot(isRsi ? 70 : isStoch ? 80 : na, "Upper Band",  lvlCol, 1, plot.style_circles, display = display.pane)
+plot(isRsi or isStoch ? 50 : na,     "Middle Band", color.new(color.gray, 75), 1, plot.style_circles, display = display.pane)
+plot(isRsi ? 30 : isStoch ? 20 : na, "Lower Band",  lvlCol, 1, plot.style_circles, display = display.pane)
+
+// ============================================================================
+// NOTICE
+// ============================================================================
+
+var table info = table.new(position.top_right, 1, 1)
+if barstate.islast and not tfOk
+    table.cell(info, 0, 0, "Structure timeframe " + tfRes + " is below the chart timeframe — nothing detected", text_color = color.gray, text_size = size.small)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(eng.evBear,               title = "Bearish Divergence", message = "Bearish MSM divergence ({{ticker}} {{interval}})")
+alertcondition(eng.evBull,               title = "Bullish Divergence", message = "Bullish MSM divergence ({{ticker}} {{interval}})")
+alertcondition(eng.evBear or eng.evBull, title = "Any Divergence",     message = "MSM divergence ({{ticker}} {{interval}})")
+
+if eng.evMsg != ""
+    alert(eng.evMsg, alert.freq_once_per_bar_close)
