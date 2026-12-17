@@ -118,7 +118,7 @@ grpStruct = "HTF Structure FVGs"
 histLen      = input.int(500, "Structure History Length", minval = 10, maxval = 5000, group = grpStruct, tooltip = "How many past structure points per timeframe the gap backtrack can search. A point with no qualifying earlier high/low inside this history forms no gap.")
 maxBacktrack = input.int(0, "Max Backtrack (points)", minval = 0, maxval = 1000, group = grpStruct, tooltip = "Only accept a gap when the backtracked high/low is within this many structure points of the new point. 0 = unlimited (same as Better FVGs default).")
 wickCheck    = input.string("Off", "Candle Validation", options = ["Off", "Trim", "Reject"], group = grpStruct, tooltip = "Structure points ignore wicks that never became points. This checks the chart candles between the move through the gap and the gap-forming point.\n\nOff: pure structure (matches Better FVGs default).\nTrim: if a wick re-entered the gap, shrink the gap to the untouched part.\nReject: discard gaps that a wick re-entered.")
-tfAtrLen     = input.int(14, "Gap Size ATR Length", minval = 1, group = grpStruct, tooltip = "ATR of each gap's own timeframe, used by the min / max gap size filters.")
+tfAtrLen     = input.int(14, "Timeframe ATR Length", minval = 1, group = grpStruct, tooltip = "ATR of each timeframe's own candles. Used by the HTF min / max gap size filters and by the LTF 'Min IFVG Range (ATR multiple)' filter.")
 
 grpOut = "HTF Outlier Swing Filter"
 useOutlier = input.bool(true, "Only Outlier-Swing HTF FVGs", group = grpOut, tooltip = "Keep an HTF structure FVG only if the swing that created it (backtracked point -> next structure point, the leg that ran through the gap) was an outlier on the FVG's timeframe. Off = every structure FVG counts (V3 behaviour).")
@@ -178,6 +178,7 @@ ltfMinAtr   = input.float(0.0, "Min Gap Size (ATR multiple)", minval = 0, step =
 ltfMinHOn   = input.bool(false, "Min IFVG Range", inline = "lmh", group = grpLtf, tooltip = "Ignore inversions whose whole IFVG process covered less than this: highest high minus lowest low of every LTF candle from candle 1 of the FVG (the leg in) through the candle that closed through it (the leg out). Checked at inversion. Ticks = multiples of the symbol's minimum tick; Percent = percent of the range's midpoint price. Independent of the gap-size ATR filter above.")
 ltfMinHVal  = input.float(10, "", minval = 0, step = 1, inline = "lmh", group = grpLtf)
 ltfMinHUnit = input.string("Ticks", "", options = ["Ticks", "Price", "Percent"], inline = "lmh", group = grpLtf)
+ltfMinRngAtr = input.float(0.0, "Min IFVG Range (ATR multiple)", minval = 0, step = 0.25, group = grpLtf, tooltip = "Ignore inversions whose whole IFVG range (highest high minus lowest low from candle 1 of the FVG through the inverting candle) is smaller than this many ATRs of the LTF timeframe's own candles ('Timeframe ATR Length', measured up to the candle before the inversion). 0 disables. Independent of 'Min IFVG Range' above; an inversion must pass both.")
 ltfMaxBars  = input.int(6, "Max Candles To Form IFVG", minval = 4, maxval = 500, group = grpLtf, tooltip = "Maximum number of LTF candles from candle 1 of the FVG through the candle that closes through it, inclusive. The 3-candle FVG plus the inverting candle is the minimum (4). A gap that has not been closed through within this many candles is dropped.")
 ltfMaxCands = input.int(50, "Max Tracked FVGs Per Timeframe", minval = 1, maxval = 200, group = grpLtf)
 
@@ -345,8 +346,12 @@ ltfMinGap  = ltfMinAtr * atrVal
 ltfMinRange(float hi, float lo) =>
     ltfMinHUnit == "Ticks" ? ltfMinHVal * syminfo.mintick : ltfMinHUnit == "Percent" ? ltfMinHVal / 100 * math.avg(hi, lo) : ltfMinHVal
 
-ltfRangeOk(float hi, float lo) =>
-    not ltfMinHOn or hi - lo >= ltfMinRange(hi, lo)
+// atr = the LTF timeframe's own ATR; with the ATR filter on, an unknown ATR
+// (first candles of the chart) fails it.
+ltfRangeOk(float hi, float lo, float atr) =>
+    bool fixedOk = not ltfMinHOn or hi - lo >= ltfMinRange(hi, lo)
+    bool atrOk   = ltfMinRngAtr <= 0 or (not na(atr) and hi - lo >= ltfMinRngAtr * atr)
+    fixedOk and atrOk
 drawSigBox = markerStyle != "Dot"
 dotSz      = dotSize == "Tiny" ? size.tiny : dotSize == "Small" ? size.small : size.normal
 drawSigDot = markerStyle != "Candle Box"
@@ -1136,7 +1141,7 @@ signalText(TfState st, array<Fvg> cands, bool bullSig, float cClose) =>
     if array.size(cands) > 0
         array<Fvg> ok = array.new<Fvg>()
         for f in cands
-            if ltfRangeOk(f.rngHi, f.rngLo) and (not oppFilter or roomFor1R(f, bullSig, cClose))
+            if ltfRangeOk(f.rngHi, f.rngLo, st.atr) and (not oppFilter or roomFor1R(f, bullSig, cClose))
                 array.push(ok, f)
         if array.size(ok) > 0
             string htfNames = htfMatchNames(ok, bullSig, st.sec)
@@ -1180,11 +1185,15 @@ rejectText(TfState st, array<Fvg> cands, bool bullSig, float cClose) =>
     string out = ""
     for f in cands
         string r = ""
-        if not ltfRangeOk(f.rngHi, f.rngLo)
+        if not ltfRangeOk(f.rngHi, f.rngLo, st.atr)
             bool near = touchesHtf(s1, f, bullSig, st.sec) or touchesHtf(s2, f, bullSig, st.sec) or touchesHtf(s3, f, bullSig, st.sec)
                  or touchesHtf(s4, f, bullSig, st.sec) or touchesHtf(s5, f, bullSig, st.sec) or touchesHtf(s6, f, bullSig, st.sec)
             if near
-                r := "IFVG range " + str.tostring(f.rngHi - f.rngLo, format.mintick) + " < min " + str.tostring(ltfMinRange(f.rngHi, f.rngLo), format.mintick)
+                float rng = f.rngHi - f.rngLo
+                if ltfMinHOn and rng < ltfMinRange(f.rngHi, f.rngLo)
+                    r := appendName(r, "IFVG range " + str.tostring(rng, format.mintick) + " < min " + str.tostring(ltfMinRange(f.rngHi, f.rngLo), format.mintick), "\n")
+                if ltfMinRngAtr > 0 and (na(st.atr) or rng < ltfMinRngAtr * st.atr)
+                    r := appendName(r, "IFVG range " + (na(st.atr) or st.atr <= 0 ? "n/a (ATR not ready)" : str.tostring(rng / st.atr, "#.##") + " ATR") + " < min " + str.tostring(ltfMinRngAtr) + " ATR", "\n")
         r := appendName(r, rejectOne(s1, f, bullSig, st.sec), "\n")
         r := appendName(r, rejectOne(s2, f, bullSig, st.sec), "\n")
         r := appendName(r, rejectOne(s3, f, bullSig, st.sec), "\n")
