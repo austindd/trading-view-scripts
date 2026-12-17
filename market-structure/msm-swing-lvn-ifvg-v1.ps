@@ -1,0 +1,772 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © scientificbest
+
+//@version=5
+indicator("MSM Swing LVN IFVG [SB]", "Swing LVN IFVG [SB]", overlay = true
+  , max_bars_back    = 5000
+  , max_labels_count = 500
+  , max_lines_count  = 500
+  , max_boxes_count  = 500)
+
+// ============================================================================
+// OVERVIEW
+// ============================================================================
+//
+// Marks LTF IFVGs that trade into a low volume node (LVN) of a recent
+// higher-timeframe MSM swing.
+//
+// Swings: MSM V9's point-producing state machine runs on candles of the Swing
+// Timeframe, aggregated locally from chart bars (Better FVGs engine: a candle
+// closes on its confirmed last chart bar, falling back to the first bar of the
+// next period). Points alternate high / low, so every confirmed point closes a
+// swing from the previous point.
+//
+// Profiles (MSM Swing Volume Profile V1): when a swing is confirmed, the chart
+// bars from its start point to its end point (inclusive) are binned into N
+// price rows over the swing's low -> high, each bar's volume spread uniformly
+// over its own high-low range.
+//
+// LVNs: the swing's rows are ranked by volume, lowest first, and taken in that
+// order until "LVNs Per Swing" INTERIOR rows have been taken. The swing's top
+// and bottom rows (the edges, which are thin because price only wicked there)
+// are kept if they come up along the way but do not use up a slot — so a swing
+// gives N LVNs, N + 1 when one edge ranks among them, N + 2 when both do. Only
+// the last M swings' LVNs are tracked.
+//
+// LVN lifecycle:
+//   Armed    — on the chart bar the swing (and so its profile) is confirmed.
+//              Anything before that does not count.
+//   Touched  — the first chart bar after arming whose range overlaps the row.
+//              A touched LVN is still live.
+//   Consumed — the swing containing the touch bar completes, i.e. an MSM point
+//              is confirmed whose bar is at or after the touch bar. A touch
+//              after that point's bar belongs to the next swing, so the LVN
+//              lives on until that one completes.
+//
+// IFVGs (FVG/IFVG Reversal V2-V5 LTF side): traditional 3-candle FVGs on up
+// to 4 LTF timeframes, never drawn. An LTF candle CLOSING beyond the far edge
+// within "Max Candles To Form IFVG" candles (counted from candle 1) inverts
+// the gap. The inversion signals when any LTF candle from candle 1 through
+// the inverting candle traded into an LVN that is not consumed and was armed
+// before candle 1 started (no hindsight). Direction is not filtered: a
+// bullish inversion and a bearish one both count.
+//
+// Per bar: LVN touches are updated first, then LTF candles (signals), then the
+// swing timeframe (consumption and new LVNs). An IFVG whose inverting candle
+// closes on the bar that consumes its LVN therefore still signals.
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+grpStruct = "Swing Structure"
+swingTf = input.timeframe("60", "Swing Timeframe", group = grpStruct, tooltip = "MSM structure is detected on candles of this timeframe, aggregated from chart bars, so it must be >= the chart timeframe. Profiles always use chart-bar volume.")
+
+grpVp = "Swing Volume Profiles"
+vpRows        = input.int(24, "Rows Per Profile", minval = 4, maxval = 100, group = grpVp, tooltip = "Number of price rows each swing is split into. Each row is a candidate volume node.")
+lvnPerSwing   = input.int(3, "LVNs Per Swing", minval = 1, maxval = 10, group = grpVp, tooltip = "Lowest-volume interior rows taken from each swing. The swing's top / bottom row is also kept when it ranks among them, without using up a slot (N, N + 1 or N + 2 LVNs per swing).")
+swingsTracked = input.int(10, "Swings To Track", minval = 1, maxval = 100, group = grpVp, tooltip = "LVNs come from this many most recent swings. Capped automatically so LVN and signal boxes fit TradingView's 500-box limit.")
+showProfiles  = input.bool(true, "Show Profiles", group = grpVp)
+profilesShown = input.int(5, "Profiles Shown", minval = 1, maxval = 50, group = grpVp, tooltip = "Most recent swings whose profile is drawn. Capped automatically by the box budget left after LVN and signal boxes.")
+vpWidthPct    = input.float(70, "Max Width (% of swing length)", minval = 5, maxval = 100, group = grpVp, tooltip = "Width of the highest-volume row, as a percentage of the swing's length in bars. Rows grow rightward from the swing's start.")
+showLegs      = input.bool(true, "Show Swing Legs", group = grpVp, tooltip = "Line from each drawn swing's start point to its end point.")
+upCol         = input.color(color.new(color.teal, 75), "Up Swing Rows", group = grpVp)
+downCol       = input.color(color.new(color.red, 75), "Down Swing Rows", group = grpVp)
+lvnRowCol     = input.color(color.new(color.yellow, 30), "LVN Rows", group = grpVp)
+legColor      = input.color(color.new(color.gray, 30), "Swing Leg", group = grpVp)
+
+grpLvn = "LVN Levels"
+showLvn       = input.bool(true, "Show LVN Levels", group = grpLvn, tooltip = "Box per LVN from the bar it was armed (swing confirmed) to the right.")
+lvnLiveCol    = input.color(color.new(#ffeb3b, 80), "Untouched", group = grpLvn)
+lvnTouchCol   = input.color(color.new(#ff9800, 85), "Touched (swing open)", group = grpLvn)
+lvnDoneCol    = input.color(color.new(#787b86, 92), "Consumed", group = grpLvn)
+keepConsumed  = input.bool(true, "Keep Consumed LVNs", group = grpLvn, tooltip = "Keep consumed LVNs on the chart, cut off at the consuming bar, until their swing rolls out of the tracked set. Off deletes them.")
+lvnExtend     = input.int(5, "Extend Right (bars)", minval = 0, maxval = 200, group = grpLvn)
+
+grpLtf = "IFVG Timeframes"
+l1On = input.bool(true, "1", inline = "l1", group = grpLtf)
+l1Tf = input.timeframe("1", "", inline = "l1", group = grpLtf)
+l2On = input.bool(true, "2", inline = "l2", group = grpLtf)
+l2Tf = input.timeframe("2", "", inline = "l2", group = grpLtf)
+l3On = input.bool(true, "3", inline = "l3", group = grpLtf)
+l3Tf = input.timeframe("3", "", inline = "l3", group = grpLtf)
+l4On = input.bool(true, "4", inline = "l4", group = grpLtf)
+l4Tf = input.timeframe("5", "", inline = "l4", group = grpLtf)
+ltfMinAtr   = input.float(0.0, "Min Gap Size (ATR multiple)", minval = 0, step = 0.05, group = grpLtf, tooltip = "Ignore LTF gaps smaller than chart ATR * this value. 0 disables the filter.")
+ltfMaxBars  = input.int(6, "Max Candles To Form IFVG", minval = 4, maxval = 500, group = grpLtf, tooltip = "Maximum number of LTF candles from candle 1 of the FVG through the candle that closes through it, inclusive. The 3-candle FVG plus the inverting candle is the minimum (4).")
+ltfMaxCands = input.int(50, "Max Tracked FVGs Per Timeframe", minval = 1, maxval = 200, group = grpLtf)
+
+grpSig = "Signals"
+markerStyle  = input.string("Dot + Candle Box", "Marker", options = ["Dot + Candle Box", "Dot", "Candle Box"], group = grpSig, tooltip = "Candle Box outlines the LTF candle that completed the inversion. Dot sits below (bull) / above (bear) it; hover it for the timeframes and LVNs involved.")
+dotSize      = input.string("Small", "Dot Size", options = ["Tiny", "Small", "Normal"], group = grpSig)
+dotOffset    = input.float(0.3, "Dot Offset (ATR multiple)", minval = 0, step = 0.05, group = grpSig)
+sigBullCol   = input.color(#00e676, "Bull", inline = "sc", group = grpSig)
+sigBearCol   = input.color(#ff1744, "Bear", inline = "sc", group = grpSig)
+sigBoxTransp = input.int(75, "Candle Box Transparency", minval = 0, maxval = 100, group = grpSig)
+maxSignals   = input.int(100, "Max Signals Kept", minval = 10, maxval = 300, group = grpSig, tooltip = "Oldest signal markers are deleted beyond this count.")
+dynAlerts    = input.bool(true, "Send Dynamic Alerts", group = grpSig, tooltip = "Fire alert() messages naming the timeframes and LVNs. Requires an alert created with 'Any alert() function call'.")
+
+grpGen = "General"
+atrLen = input.int(200, "Chart ATR Length", minval = 1, group = grpGen, tooltip = "Chart-timeframe ATR used by the LTF minimum gap size filter and the signal dot offset.")
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+// One low volume node: a single profile row of a confirmed swing.
+type Lvn
+    float top
+    float bot
+    float share                   // fraction of the swing's volume in this row
+    int   rank                    // 1 = lowest-volume row of the swing
+    bool  edge                    // top or bottom row of the swing
+    bool  up                      // swing direction (low -> high)
+    int   armedBar                // chart bar the swing was confirmed on
+    int   touchBar    = na        // first chart bar after arming that traded into it
+    int   consumedBar = na        // chart bar the touching swing completed on
+    box   bx          = na
+
+// One confirmed swing, its LVNs and (while among the newest) its profile.
+type Swing
+    int        b0
+    int        b1
+    float      p0
+    float      p1
+    array<Lvn> lvns
+    array<box> rows
+    line       leg = na
+
+// LTF 3-candle FVG. Owns no drawings; lives until it inverts or expires.
+type Fvg
+    bool         bull
+    float        top
+    float        bottom
+    int          c1Start          // first chart bar of candle 1
+    int          age = 0          // candles completed after candle 3
+    array<float> legH             // high of every LTF candle from candle 1 through the latest
+    array<float> legL
+
+// Per-timeframe state: candle aggregation, then MSM (swing TF) or the
+// 3-candle history and live FVGs (LTF).
+type TfState
+    string       name
+    int          sec
+    bool         on
+    bool         isHtf
+    // developing candle
+    float        cO       = na
+    float        cH       = na
+    float        cL       = na
+    float        cC       = na
+    int          cStart   = na
+    bool         cOpen    = false
+    bool         cPartial = false
+    // previous completed candle
+    float        pH       = na
+    float        pL       = na
+    // MSM state machine (swing TF)
+    bool         ready    = false
+    bool         lookLow  = false
+    bool         lookHigh = false
+    float        vHigh    = na
+    float        vLow     = na
+    int          vHighBar = na
+    int          vLowBar  = na
+    float        lastP    = na    // latest structure point, start of the next swing
+    int          lastB    = na
+    // LTF: last 3 completed candles, oldest first
+    array<float> c3H
+    array<float> c3L
+    array<int>   c3S
+    array<Fvg>   fvgs
+    // per-bar outputs (LTF)
+    string       bullTxt  = ""
+    string       bearTxt  = ""
+    float        bullY    = na
+    float        bearY    = na
+    int          sigBar   = na
+
+// ============================================================================
+// CONSTANTS & CALCS
+// ============================================================================
+
+MAX_BACK   = 4999
+atrVal     = nz(ta.atr(atrLen))
+ltfMinGap  = ltfMinAtr * atrVal
+drawSigBox = markerStyle != "Dot"
+drawSigDot = markerStyle != "Candle Box"
+dotSz      = dotSize == "Tiny" ? size.tiny : dotSize == "Small" ? size.small : size.normal
+chartSec   = timeframe.in_seconds(timeframe.period)
+halfMs     = chartSec * 500       // half a chart bar, in milliseconds
+
+// Box budget (500): signal boxes, then LVN boxes, then profile rows.
+int sigBudget  = drawSigBox ? maxSignals : 0
+int swingsEff  = showLvn ? math.max(1, math.min(swingsTracked, int((500 - sigBudget) / (lvnPerSwing + 2)))) : swingsTracked
+int lvnBudget  = showLvn ? swingsEff * (lvnPerSwing + 2) : 0
+int profilesEff = showProfiles ? math.max(0, math.min(profilesShown, swingsEff, int((500 - sigBudget - lvnBudget) / vpRows))) : 0
+
+swRes = swingTf == "" ? timeframe.period : swingTf
+l1Res = l1Tf == "" ? timeframe.period : l1Tf
+l2Res = l2Tf == "" ? timeframe.period : l2Tf
+l3Res = l3Tf == "" ? timeframe.period : l3Tf
+l4Res = l4Tf == "" ? timeframe.period : l4Tf
+
+swSec = timeframe.in_seconds(swRes)
+l1Sec = timeframe.in_seconds(l1Res)
+l2Sec = timeframe.in_seconds(l2Res)
+l3Sec = timeframe.in_seconds(l3Res)
+l4Sec = timeframe.in_seconds(l4Res)
+
+// Timeframes below the chart timeframe cannot be aggregated from chart bars.
+swOk = swSec >= chartSec
+l1Ok = l1On and l1Sec >= chartSec
+l2Ok = l2On and l2Sec >= chartSec
+l3Ok = l3On and l3Sec >= chartSec
+l4Ok = l4On and l4Sec >= chartSec
+
+float cumVolume = ta.cum(nz(volume))
+if barstate.islast and cumVolume == 0
+    runtime.error("No volume is provided by the data vendor for this symbol.")
+
+var array<Swing> swings    = array.new<Swing>()
+var array<box>   sigBoxes  = array.new<box>()
+var array<label> sigLabels = array.new<label>()
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
+// "5" -> "5m", "60" -> "1h", "240" -> "4h", "D" -> "D".
+tfName(string tf) =>
+    float n   = str.tonumber(tf)
+    string out = tf
+    if not na(n)
+        out := n >= 60 and n % 60 == 0 ? str.tostring(n / 60) + "h" : str.tostring(n) + "m"
+    out
+
+appendName(string list, string nm, string sep) =>
+    list == "" ? nm : list + sep + nm
+
+addUnique(string list, string nm, string sep) =>
+    str.contains(list, nm) ? list : appendName(list, nm, sep)
+
+minNa(float a, float b) =>
+    na(a) ? b : na(b) ? a : math.min(a, b)
+
+maxNa(float a, float b) =>
+    na(a) ? b : na(b) ? a : math.max(a, b)
+
+// Open time of a chart bar, na when it is beyond the history buffer.
+barTime(int b) =>
+    int t   = na
+    int off = bar_index - b
+    if off >= 0 and off <= MAX_BACK
+        t := time[off]
+    t
+
+newTf(string tf, int sec, bool on, bool isHtf) =>
+    TfState.new(
+      name  = tf,
+      sec   = sec,
+      on    = on,
+      isHtf = isHtf,
+      c3H   = array.new<float>(),
+      c3L   = array.new<float>(),
+      c3S   = array.new<int>(),
+      fvgs  = array.new<Fvg>())
+
+// Highest high over chart bars [fromBar, toBar]; ties go to the most recent bar
+// (same as MSM's findHighestBetween).
+highestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float h = high[bar_index - b]
+            if na(best) or h > best
+                best    := h
+                bestBar := b
+    [best, bestBar]
+
+lowestIn(int fromBar, int toBar) =>
+    float best    = na
+    int   bestBar = na
+    int   lo      = math.max(fromBar, bar_index - MAX_BACK)
+    if toBar >= lo
+        for b = toBar to lo
+            float l = low[bar_index - b]
+            if na(best) or l < best
+                best    := l
+                bestBar := b
+    [best, bestBar]
+
+// ============================================================================
+// VOLUME PROFILE & LVNs
+// ============================================================================
+
+// Volume per price row for chart bars b0..b1 (inclusive) over [lo, hi]. Row 0
+// is the bottom. A bar's volume is spread uniformly over its high-low range
+// and only the part overlapping each row is counted.
+profileVolumes(int b0, int b1, float lo, float hi) =>
+    float[] vols = array.new<float>(vpRows, 0.0)
+    float step = (hi - lo) / vpRows
+    int first = math.max(b0, bar_index - MAX_BACK)
+    if step > 0 and first <= b1
+        for b = first to b1
+            int i = bar_index - b
+            float bh = high[i]
+            float bl = low[i]
+            float v = volume[i]
+            if not na(v) and v > 0 and not na(bh) and not na(bl)
+                if bh == bl
+                    if bh >= lo and bh <= hi
+                        int r = math.min(vpRows - 1, int(math.floor((bh - lo) / step)))
+                        array.set(vols, r, array.get(vols, r) + v)
+                else
+                    float top = math.min(bh, hi)
+                    float bot = math.max(bl, lo)
+                    if top > bot
+                        int r0 = math.max(0, int(math.floor((bot - lo) / step)))
+                        int r1 = math.min(vpRows - 1, int(math.floor((top - lo) / step)))
+                        for r = r0 to r1
+                            float rowBot = lo + step * r
+                            float overlap = math.min(top, rowBot + step) - math.max(bot, rowBot)
+                            if overlap > 0
+                                array.set(vols, r, array.get(vols, r) + v * overlap / (bh - bl))
+    vols
+
+clearProfile(Swing s) =>
+    for b in s.rows
+        box.delete(b)
+    array.clear(s.rows)
+    line.delete(s.leg)
+    s.leg := na
+    true
+
+deleteSwing(Swing s) =>
+    clearProfile(s)
+    for z in s.lvns
+        box.delete(z.bx)
+    true
+
+lvnText(Lvn z) =>
+    str.tostring(z.bot, format.mintick) + "-" + str.tostring(z.top, format.mintick) +
+      " (" + (z.up ? "up" : "down") + " swing, #" + str.tostring(z.rank) + (z.edge ? " edge" : "") +
+      ", " + str.tostring(z.share * 100, "#.##") + "% vol)"
+
+// A confirmed swing from (b0Raw, p0) to (b1, p1): build its profile, pick its
+// LVNs and draw them. Old swings are retired before drawing so the box count
+// never overshoots the budget.
+addSwing(int b0Raw, float p0, int b1, float p1) =>
+    int   b0   = math.max(b0Raw, bar_index - MAX_BACK)
+    float lo   = math.min(p0, p1)
+    float hi   = math.max(p0, p1)
+    bool  up   = p1 > p0
+    float step = (hi - lo) / vpRows
+    float[] vols = profileVolumes(b0, b1, lo, hi)
+    float total  = array.sum(vols)
+
+    Swing s = Swing.new(b0, b1, p0, p1, array.new<Lvn>(), array.new<box>())
+    array.push(swings, s)
+    while array.size(swings) > swingsEff
+        deleteSwing(array.shift(swings))
+    int old = array.size(swings) - 1 - profilesEff
+    if old >= 0
+        clearProfile(array.get(swings, old))
+
+    if total > 0
+        // Lowest rows first; edges are kept when they come up but do not count
+        // toward the N interior rows.
+        bool[] isLvn = array.new<bool>(vpRows, false)
+        int[]  idx   = array.sort_indices(vols, order.ascending)
+        int interior = 0
+        for k = 0 to vpRows - 1
+            if interior >= lvnPerSwing
+                break
+            int  r    = array.get(idx, k)
+            bool edge = r == 0 or r == vpRows - 1
+            Lvn z = Lvn.new(
+              top      = lo + step * (r + 1),
+              bot      = lo + step * r,
+              share    = array.get(vols, r) / total,
+              rank     = k + 1,
+              edge     = edge,
+              up       = up,
+              armedBar = bar_index)
+            if showLvn
+                z.bx := box.new(bar_index, z.top, bar_index + lvnExtend, z.bot
+                  , border_color = color.new(lvnLiveCol, 50), border_width = 1, bgcolor = lvnLiveCol)
+            array.push(s.lvns, z)
+            array.set(isLvn, r, true)
+            if not edge
+                interior += 1
+
+        if profilesEff > 0
+            float maxV = array.max(vols)
+            float maxW = math.max(1, b1 - b0) * vpWidthPct / 100
+            for r = 0 to vpRows - 1
+                float v = array.get(vols, r)
+                if v > 0
+                    int   w = math.max(1, int(math.round(v / maxV * maxW)))
+                    color c = array.get(isLvn, r) ? lvnRowCol : up ? upCol : downCol
+                    array.push(s.rows, box.new(b0, lo + step * (r + 1), b0 + w, lo + step * r
+                      , border_color = color.new(c, 100), border_width = 0, bgcolor = c))
+    if profilesEff > 0 and showLegs
+        s.leg := line.new(b0, p0, b1, p1, color = legColor, width = 1)
+    true
+
+// An MSM point at pointBar was confirmed: the swing containing every touch at
+// or before pointBar has completed, so those touched LVNs are consumed.
+consumeTouched(int pointBar) =>
+    for s in swings
+        for z in s.lvns
+            if na(z.consumedBar) and not na(z.touchBar)
+                if z.touchBar <= pointBar
+                    z.consumedBar := bar_index
+                    if not na(z.bx)
+                        if keepConsumed
+                            box.set_right(z.bx, bar_index)
+                            box.set_bgcolor(z.bx, lvnDoneCol)
+                            box.set_border_color(z.bx, color.new(lvnDoneCol, 60))
+                            box.set_border_style(z.bx, line.style_dotted)
+                        else
+                            box.delete(z.bx)
+                            z.bx := na
+    true
+
+// Runs first on every bar: record first touches after arming, extend live boxes.
+updateLvns() =>
+    for s in swings
+        for z in s.lvns
+            if na(z.consumedBar)
+                if na(z.touchBar) and bar_index > z.armedBar and high >= z.bot and low <= z.top
+                    z.touchBar := bar_index
+                    if not na(z.bx)
+                        box.set_bgcolor(z.bx, lvnTouchCol)
+                        box.set_border_color(z.bx, color.new(lvnTouchCol, 50))
+                        box.set_border_style(z.bx, line.style_dashed)
+                if not na(z.bx)
+                    box.set_right(z.bx, bar_index + lvnExtend)
+    true
+
+// ============================================================================
+// STRUCTURE POINTS (swing TF)
+// ============================================================================
+
+onPoint(TfState st, float price, int bar) =>
+    consumeTouched(bar)
+    if not na(st.lastP) and price != st.lastP
+        addSwing(st.lastB, st.lastP, bar, price)
+    st.lastP := price
+    st.lastB := bar
+
+// ============================================================================
+// LTF 3-CANDLE FVGs & INVERSIONS
+// ============================================================================
+
+// Record a completed LTF candle and look for an FVG in the last three:
+// candle 1 = oldest, candle 3 = the one that just closed. The partial first
+// candle on the chart is skipped.
+ltfPushCandle(TfState st, float h, float l) =>
+    if not st.cPartial
+        array.push(st.c3H, h)
+        array.push(st.c3L, l)
+        array.push(st.c3S, st.cStart)
+        if array.size(st.c3H) > 3
+            array.shift(st.c3H)
+            array.shift(st.c3L)
+            array.shift(st.c3S)
+        if array.size(st.c3H) == 3
+            float h1  = array.get(st.c3H, 0)
+            float lo1 = array.get(st.c3L, 0)
+            float h3  = array.get(st.c3H, 2)
+            float lo3 = array.get(st.c3L, 2)
+            bool bullGap = lo3 > h1
+            bool bearGap = h3 < lo1
+            if bullGap or bearGap
+                float gapTop = bullGap ? lo3 : lo1
+                float gapBot = bullGap ? h1 : h3
+                if gapTop - gapBot >= ltfMinGap
+                    Fvg f = Fvg.new(
+                      bull    = bullGap,
+                      top     = gapTop,
+                      bottom  = gapBot,
+                      c1Start = array.get(st.c3S, 0),
+                      legH    = array.from(h1, array.get(st.c3H, 1), h3),
+                      legL    = array.from(lo1, array.get(st.c3L, 1), lo3))
+                    if array.size(st.fvgs) >= ltfMaxCands
+                        array.shift(st.fvgs)
+                    array.push(st.fvgs, f)
+
+// Any LTF candle of the IFVG (candle 1 through the inverting candle) traded
+// into the LVN.
+legTouches(Fvg f, Lvn z) =>
+    bool hit = false
+    for k = 0 to array.size(f.legH) - 1
+        if array.get(f.legH, k) >= z.bot and array.get(f.legL, k) <= z.top
+            hit := true
+            break
+    hit
+
+// LVNs (as text) that the inverted gap qualifies against: not consumed, armed
+// before candle 1 started, and touched by one of the IFVG's candles.
+lvnMatches(Fvg f, string list) =>
+    string out = list
+    for s in swings
+        for z in s.lvns
+            if na(z.consumedBar) and z.armedBar < f.c1Start
+                if legTouches(f, z)
+                    out := addUnique(out, lvnText(z), "\n  ")
+    out
+
+signalText(TfState st, array<Fvg> inv) =>
+    string lv = ""
+    for f in inv
+        lv := lvnMatches(f, lv)
+    lv == "" ? "" : tfName(st.name) + " IFVG in " + tfName(swRes) + " LVN:\n  " + lv
+
+drawSignalBox(bool bullSig, int cStart, int endBar, float hi, float lo) =>
+    col = bullSig ? sigBullCol : sigBearCol
+    int tLeft  = barTime(cStart)
+    int tRight = barTime(endBar)
+    if not na(tLeft) and not na(tRight)
+        b = box.new(tLeft - halfMs, hi, tRight + halfMs, lo
+          , xloc = xloc.bar_time, border_color = col, border_width = 1
+          , bgcolor = color.new(col, sigBoxTransp))
+        array.push(sigBoxes, b)
+        if array.size(sigBoxes) > maxSignals
+            box.delete(array.shift(sigBoxes))
+
+// Small dot below (bull) / above (bear) the inverting candle, drawn as a
+// bullet character because label.style_circle bottoms out too large.
+drawSignalDot(bool bullSig, string txt, float y, int x) =>
+    col = bullSig ? sigBullCol : sigBearCol
+    off = dotOffset * atrVal
+    l = label.new(x, bullSig ? y - off : y + off, "•"
+      , style = label.style_none, textcolor = col, size = dotSz, tooltip = txt)
+    array.push(sigLabels, l)
+    if array.size(sigLabels) > maxSignals
+        label.delete(array.shift(sigLabels))
+
+// An LTF candle (chart bars cStart..endBar) just closed: check tracked gaps
+// for inversions and turn those that traded into a live LVN into signals.
+// Runs before the candle joins the 3-candle history, so a gap completed by
+// this candle cannot invert on it.
+ltfCandleClosed(TfState st, int endBar, int cStart, float cHigh, float cLow, float cClose) =>
+    array<Fvg> invBull = array.new<Fvg>()   // gaps that just inverted bullish
+    array<Fvg> invBear = array.new<Fvg>()
+    if array.size(st.fvgs) > 0
+        for i = array.size(st.fvgs) - 1 to 0
+            Fvg f = array.get(st.fvgs, i)
+            f.age := f.age + 1
+            array.push(f.legH, cHigh)
+            array.push(f.legL, cLow)
+            // Inversion needs the candle to CLOSE beyond the far edge.
+            bool inverted = f.bull ? cClose < f.bottom : cClose > f.top
+            if inverted
+                if f.bull
+                    array.push(invBear, f)
+                else
+                    array.push(invBull, f)
+                array.remove(st.fvgs, i)
+            // Candles 1-3 plus f.age later candles; drop the gap once no
+            // further candle could complete the IFVG in time.
+            else if 3 + f.age >= ltfMaxBars
+                array.remove(st.fvgs, i)
+    st.bullTxt := signalText(st, invBull)
+    if st.bullTxt != ""
+        st.bullY  := cLow
+        st.sigBar := endBar
+        if drawSigBox
+            drawSignalBox(true, cStart, endBar, cHigh, cLow)
+    st.bearTxt := signalText(st, invBear)
+    if st.bearTxt != ""
+        st.bearY  := cHigh
+        st.sigBar := endBar
+        if drawSigBox
+            drawSignalBox(false, cStart, endBar, cHigh, cLow)
+
+// ============================================================================
+// CANDLE AGGREGATION & STRUCTURE ENGINE (MSM V9, Better FVGs V1)
+// ============================================================================
+
+// One candle of this timeframe completed on chart bar endBar. LTF: check
+// inversions, then record the candle. Swing TF: run MSM V9's point-producing
+// state machine; extremes are scanned over chart bars, excluding the valid
+// level's own bar, exactly like MSM's findLowestBetween / findHighestBetween.
+closeCandle(TfState st, int endBar) =>
+    float o = st.cO
+    float h = st.cH
+    float l = st.cL
+    float c = st.cC
+
+    if not st.isHtf
+        ltfCandleClosed(st, endBar, st.cStart, h, l, c)
+        ltfPushCandle(st, h, l)
+    else
+        bool bearBreakdown = c < o and c < st.pL      // false while pL is na
+        bool bullBreakout  = c > o and c > st.pH
+        if not st.ready
+            // Initialisation: first bearish breakdown -> highest high in history.
+            if bearBreakdown
+                [hp, hb] = highestIn(0, endBar)
+                if not na(hp)
+                    st.vHigh    := hp
+                    st.vHighBar := hb
+                    st.ready    := true
+                    st.lookLow  := true
+                    onPoint(st, hp, hb)
+        else if st.lookLow
+            // Bullish BOS (close above the valid high) or a bullish breakout
+            // candle confirms the low of the pullback.
+            if (not na(st.vHigh) and not na(st.vLow) and c > st.vHigh) or bullBreakout
+                [lp, lb] = lowestIn(st.vHighBar + 1, endBar)
+                if not na(lp)
+                    st.vLow     := lp
+                    st.vLowBar  := lb
+                    st.lookLow  := false
+                    st.lookHigh := true
+                    onPoint(st, lp, lb)
+        else if st.lookHigh
+            if (not na(st.vLow) and not na(st.vHigh) and c < st.vLow) or bearBreakdown
+                [hp, hb] = highestIn(st.vLowBar + 1, endBar)
+                if not na(hp)
+                    st.vHigh    := hp
+                    st.vHighBar := hb
+                    st.lookHigh := false
+                    st.lookLow  := true
+                    onPoint(st, hp, hb)
+
+    st.pH := h
+    st.pL := l
+
+// Advance one timeframe by one chart bar.
+//   newPeriod    = first chart bar of a new candle of this timeframe
+//   lastOfPeriod = confirmed last chart bar of the current candle
+processTf(TfState st, bool newPeriod, bool lastOfPeriod) =>
+    st.bullTxt := ""
+    st.bearTxt := ""
+    st.bullY   := na
+    st.bearY   := na
+    st.sigBar  := na
+    if st.on
+        if newPeriod or na(st.cStart)
+            // Fallback close for a candle whose last bar was not recognised.
+            if st.cOpen
+                closeCandle(st, bar_index - 1)
+            st.cO       := open
+            st.cH       := high
+            st.cL       := low
+            st.cC       := close
+            st.cPartial := not newPeriod
+            st.cStart   := bar_index
+            st.cOpen    := true
+        else if st.cOpen
+            st.cH := math.max(st.cH, high)
+            st.cL := math.min(st.cL, low)
+            st.cC := close
+        if st.cOpen and lastOfPeriod
+            closeCandle(st, bar_index)
+            st.cOpen := false
+
+// ============================================================================
+// STATE
+// ============================================================================
+
+var TfState sw = newTf(swRes, swSec, swOk, true)
+var TfState t1 = newTf(l1Res, l1Sec, l1Ok, false)
+var TfState t2 = newTf(l2Res, l2Sec, l2Ok, false)
+var TfState t3 = newTf(l3Res, l3Sec, l3Ok, false)
+var TfState t4 = newTf(l4Res, l4Sec, l4Ok, false)
+
+// Series calls at global scope so they run on every bar. On the chart
+// timeframe timeframe.change() fires on every bar.
+swn = timeframe.change(swRes)
+ln1 = timeframe.change(l1Res)
+ln2 = timeframe.change(l2Res)
+ln3 = timeframe.change(l3Res)
+ln4 = timeframe.change(l4Res)
+
+swc = time_close(swRes)
+lc1 = time_close(l1Res)
+lc2 = time_close(l2Res)
+lc3 = time_close(l3Res)
+lc4 = time_close(l4Res)
+
+isLast(int tc) =>
+    barstate.isconfirmed and not na(tc) and time_close >= tc
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+// 1. Touches through this bar. 2. LTF inversions see that state, before this
+// bar can consume anything. 3. Swing TF: consumption and new LVNs (armed now,
+// so they can only match patterns whose candle 1 starts on a later bar).
+updateLvns()
+
+processTf(t1, ln1, isLast(lc1))
+processTf(t2, ln2, isLast(lc2))
+processTf(t3, ln3, isLast(lc3))
+processTf(t4, ln4, isLast(lc4))
+
+processTf(sw, swn, isLast(swc))
+
+// One dot per direction per bar, combining every LTF timeframe that fired.
+bullTxt = appendName(appendName(appendName(t1.bullTxt, t2.bullTxt, "\n"), t3.bullTxt, "\n"), t4.bullTxt, "\n")
+bearTxt = appendName(appendName(appendName(t1.bearTxt, t2.bearTxt, "\n"), t3.bearTxt, "\n"), t4.bearTxt, "\n")
+bullY   = minNa(minNa(t1.bullY, t2.bullY), minNa(t3.bullY, t4.bullY))
+bearY   = maxNa(maxNa(t1.bearY, t2.bearY), maxNa(t3.bearY, t4.bearY))
+sigX    = int(maxNa(maxNa(t1.sigBar, t2.sigBar), maxNa(t3.sigBar, t4.sigBar)))
+
+bullSignal = bullTxt != ""
+bearSignal = bearTxt != ""
+
+if drawSigDot
+    if bullSignal
+        drawSignalDot(true, bullTxt, bullY, sigX)
+    if bearSignal
+        drawSignalDot(false, bearTxt, bearY, sigX)
+
+// ============================================================================
+// STATUS TABLE
+// ============================================================================
+
+skipped = ""
+skipped := not swOk ? appendName(skipped, tfName(swRes) + " (swing)", ", ") : skipped
+skipped := l1On and not l1Ok ? appendName(skipped, tfName(l1Res), ", ") : skipped
+skipped := l2On and not l2Ok ? appendName(skipped, tfName(l2Res), ", ") : skipped
+skipped := l3On and not l3Ok ? appendName(skipped, tfName(l3Res), ", ") : skipped
+skipped := l4On and not l4Ok ? appendName(skipped, tfName(l4Res), ", ") : skipped
+
+var table notice = table.new(position.top_right, 1, 2)
+if barstate.islast
+    table.clear(notice, 0, 0, 0, 1)
+    int live    = 0
+    int touched = 0
+    for s in swings
+        for z in s.lvns
+            if na(z.consumedBar)
+                live += 1
+                if not na(z.touchBar)
+                    touched += 1
+    table.cell(notice, 0, 0, tfName(swRes) + " swings: " + str.tostring(array.size(swings)) + "  ·  live LVNs: " + str.tostring(live) + " (" + str.tostring(touched) + " touched)"
+      , text_color = color.gray, text_size = size.small, text_halign = text.align_right)
+    if skipped != ""
+        table.cell(notice, 0, 1, "Skipped (below chart TF): " + skipped
+          , text_color = color.gray, text_size = size.small, text_halign = text.align_right)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(bullSignal, "Bullish LVN IFVG", "LTF IFVG inverted bullish after trading into a live swing LVN")
+alertcondition(bearSignal, "Bearish LVN IFVG", "LTF IFVG inverted bearish after trading into a live swing LVN")
+alertcondition(bullSignal or bearSignal, "Any LVN IFVG", "LTF IFVG inverted after trading into a live swing LVN")
+
+if dynAlerts
+    if bullSignal
+        alert("Bullish LVN IFVG " + syminfo.ticker + ": " + str.replace_all(bullTxt, "\n", " "), alert.freq_once_per_bar)
+    if bearSignal
+        alert("Bearish LVN IFVG " + syminfo.ticker + ": " + str.replace_all(bearTxt, "\n", " "), alert.freq_once_per_bar)
